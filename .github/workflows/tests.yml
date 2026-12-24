@@ -1,0 +1,37 @@
+name: tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  unittest:
+    name: ${{ matrix.os }}, Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      # 한 환경이 실패해도 나머지 결과를 끝까지 본다
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.10", "3.13"]
+    env:
+      # 테스트 이름, 폴더, 메시지가 한글이라 Windows 기본 코드 페이지로는 출력하지 못한다
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: requirements.txt
+      # scikit-learn이 없으면 Macro-F1 비교 테스트가 비교하지 않고 통과한다
+      - run: python -m pip install -r requirements.txt scikit-learn
+      # 목 전송만 쓰므로 API 키가 필요 없다. -v는 건너뛴 테스트를 로그에 남긴다
+      - run: python -m unittest discover -s tests -v
