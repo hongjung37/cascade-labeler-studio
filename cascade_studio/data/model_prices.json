@@ -1,0 +1,79 @@
+{
+  "currency": "USD per 1M tokens",
+  "checked_at": "2026-12-24",
+  "models": {
+    "gpt-6-luna": {
+      "provider": "openai", "label": "GPT-6 Luna",
+      "prices": [{"from": "2026-01-01", "input": 0.10, "output": 0.50, "batch_input": 0.05, "batch_output": 0.25}],
+      "image": {"kind": "patch32", "multiplier": 1.2, "max_patches": 2500, "low_edge": 512, "basis": "assumed"},
+      "source": "https://developers.openai.com/api/docs/pricing",
+      "note": "이미지 배수 1.2는 GPT-6 Astra 기준값을 준용한 가정"
+    },
+    "gpt-6.1-terra": {
+      "provider": "openai", "label": "GPT-6.1 Terra",
+      "prices": [{"from": "2026-01-01", "input": 1.0, "output": 5.0, "batch_input": 0.5, "batch_output": 2.5}],
+      "image": {"kind": "patch32", "multiplier": 1.2, "max_patches": 2500, "low_edge": 512, "basis": "assumed"},
+      "source": "https://developers.openai.com/api/docs/pricing"
+    },
+    "gpt-6.2-sol": {
+      "provider": "openai", "label": "GPT-6.2 Sol",
+      "prices": [{"from": "2026-01-01", "input": 2.0, "output": 10.0, "batch_input": 1.0, "batch_output": 5.0}],
+      "image": {"kind": "patch32", "multiplier": 1.2, "max_patches": 2500, "low_edge": 512, "basis": "assumed"},
+      "source": "https://developers.openai.com/api/docs/pricing"
+    },
+    "gpt-6.3-astra": {
+      "provider": "openai", "label": "GPT-6.3 Astra",
+      "prices": [{"from": "2026-01-01", "input": 8.0, "output": 40.0, "batch_input": 4.0, "batch_output": 20.0}],
+      "image": {"kind": "patch32", "multiplier": 1.2, "max_patches": 2500, "low_edge": 512, "basis": "assumed"},
+      "source": "https://developers.openai.com/api/docs/pricing"
+    },
+    "gemini-3.1-flash-lite": {
+      "provider": "gemini", "label": "Gemini 3.1 Flash-Lite",
+      "prices": [{"from": "2026-01-01", "input": 0.25, "output": 1.50, "batch_input": 0.125, "batch_output": 0.75}],
+      "image": {"kind": "gemini", "low": 280, "medium": 560, "high": 1120, "basis": "documented"},
+      "source": "https://aistudio.google.com/docs/pricing"
+    },
+    "gemini-3.5-flash-lite": {
+      "provider": "gemini", "label": "Gemini 3.5 Flash-Lite",
+      "prices": [{"from": "2026-01-01", "input": 0.30, "output": 2.50, "batch_input": 0.15, "batch_output": 1.25}],
+      "image": {"kind": "gemini", "low": 280, "medium": 560, "high": 1120, "basis": "documented"},
+      "source": "https://aistudio.google.com/docs/pricing"
+    },
+    "gemini-3.8-flash": {
+      "provider": "gemini", "label": "Gemini 3.8 Flash",
+      "prices": [
+        {"from": "2026-01-01", "input": 0.75, "output": 3.75, "batch_input": 0.375, "batch_output": 1.875},
+        {"from": "2027-01-01", "input": 1.50, "output": 7.50, "batch_input": 0.75, "batch_output": 3.75}
+      ],
+      "image": {"kind": "gemini", "low": 280, "medium": 560, "high": 1120, "basis": "documented"},
+      "source": "https://aistudio.google.com/docs/pricing",
+      "note": "2027-01-01부터 단가 2배"
+    },
+    "gemini-4-hydrogen": {
+      "provider": "gemini", "label": "Gemini 4 Hydrogen",
+      "prices": [{"from": "2026-01-01", "input": 1.50, "output": 7.50, "batch_input": 0.75, "batch_output": 3.75}],
+      "image": {"kind": "gemini", "low": 280, "medium": 560, "high": 1120, "basis": "documented"},
+      "source": "https://aistudio.google.com/docs/pricing"
+    },
+    "gemini-4-carbon": {
+      "provider": "gemini", "label": "Gemini 4 Carbon",
+      "prices": [{"from": "2026-01-01", "input": 4.0, "output": 20.0, "batch_input": 2.0, "batch_output": 10.0}],
+      "image": {"kind": "gemini", "low": 280, "medium": 560, "high": 1120, "basis": "documented"},
+      "source": "https://aistudio.google.com/docs/pricing"
+    },
+    "claude-haiku-5-5": {
+      "provider": "anthropic", "label": "Claude Haiku 5.5",
+      "prices": [{"from": "2026-01-01", "input": 0.10, "output": 0.50, "batch_input": 0.05, "batch_output": 0.25}],
+      "image": {"kind": "patch28", "max_edge": 2576, "max_tokens": 4784, "basis": "assumed"},
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "note": "비용 비교용. Batch 어댑터는 아직 없음"
+    },
+    "claude-opus-5-6": {
+      "provider": "anthropic", "label": "Claude Opus 5.6",
+      "prices": [{"from": "2026-01-01", "input": 4.0, "output": 20.0, "batch_input": 2.0, "batch_output": 10.0}],
+      "image": {"kind": "patch28", "max_edge": 2576, "max_tokens": 4784, "basis": "documented"},
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "note": "비용 비교용. Batch 어댑터는 아직 없음"
+    }
+  }
+}

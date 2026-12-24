@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="studio-token" content="{{TOKEN}}">
+<title>사진 정리 스튜디오</title>
+<link rel="stylesheet" href="/studio.css">
+</head>
+<body>
+<header class="top">
+  <h1>사진 정리 스튜디오</h1>
+  <nav role="tablist" aria-label="화면">
+    <button role="tab" id="tab-review" data-view="review" aria-selected="true">검수 <b id="n-review"></b></button>
+    <button role="tab" id="tab-plan" data-view="plan" aria-selected="false">폴더 정리</button>
+    <button role="tab" id="tab-cost" data-view="cost" aria-selected="false">비용</button>
+    <button role="tab" id="tab-eval" data-view="eval" aria-selected="false">평가</button>
+    <button role="tab" id="tab-export" data-view="export" aria-selected="false">내보내기</button>
+  </nav>
+  <button id="theme" class="quiet" type="button">다크룸</button>
+</header>
+<p id="mock-note" class="alert" hidden>목 모드입니다. 라벨은 합성 데이터용 모의 결과이며 실제 모델이 사진을 본 것이 아닙니다.</p>
+
+<main>
+  <section id="view-review" class="view" role="tabpanel" aria-labelledby="tab-review">
+    <div class="review">
+      <aside class="strip">
+        <label class="modes"><span class="sr">검수 목록</span>
+          <select id="mode">
+            <option value="review">검수 대기</option>
+            <option value="audit">무작위 점검</option>
+            <option value="gold">골드셋 만들기</option>
+            <option value="done">확정한 사진</option>
+          </select>
+        </label>
+        <ol id="strip" aria-label="사진 목록"></ol>
+      </aside>
+      <div class="stage">
+        <figure id="frame"><img id="photo" alt=""><span id="mark" aria-hidden="true"></span></figure>
+        <div class="caption">
+          <p id="path"></p><p id="shot"></p>
+          <div id="members" aria-label="같은 묶음의 다른 컷"></div>
+        </div>
+      </div>
+      <aside class="desk">
+        <div id="why"></div>
+        <fieldset id="opinions"><legend>모델 의견 <kbd>Space</kbd></legend><div id="opinion-list"></div></fieldset>
+        <fieldset><legend>컷 등급</legend><div id="grades" class="grades">
+          <button type="button" data-grade="A">A <small>보관</small><kbd>1</kbd></button>
+          <button type="button" data-grade="B">B <small>기록</small><kbd>2</kbd></button>
+          <button type="button" data-grade="C">C <small>탈락 후보</small><kbd>3</kbd></button>
+        </div></fieldset>
+        <fieldset><legend>카테고리</legend><div id="categories" class="chips"></div></fieldset>
+        <fieldset><legend>폴더</legend><div id="folders" class="chips"></div></fieldset>
+        <label id="cluster-row" class="check"><input type="checkbox" id="cluster" checked> <span></span></label>
+        <div class="actions">
+          <button type="button" id="confirm" class="primary">확정 <kbd>Enter</kbd></button>
+          <button type="button" id="skip">건너뛰기 <kbd>→</kbd></button>
+          <button type="button" id="undo">되돌리기 <kbd>Z</kbd></button>
+        </div>
+      </aside>
+    </div>
+    <div id="review-empty" class="empty" hidden></div>
+  </section>
+
+  <section id="view-plan" class="view" role="tabpanel" aria-labelledby="tab-plan" hidden>
+    <div class="plan-head"><p id="plan-line"></p>
+      <div class="options">
+        <label>날짜 폴더 <select data-option="date_subfolder"><option value="none">없음</option><option value="year">연도</option><option value="month">연-월</option></select></label>
+        <label>방식 <select data-option="file_mode"><option value="move">이동</option><option value="copy">복사</option></select></label>
+        <label class="check"><input type="checkbox" data-option="route_c_grade"> C컷은 정리대기로</label>
+      </div></div>
+    <div id="plan-alerts"></div>
+    <div class="trees"><section><h2>지금</h2><div id="tree-before"></div></section><section><h2>정리 후</h2><div id="tree-after"></div></section></div>
+    <section><h2>옮길 파일</h2>
+      <input id="move-filter" type="search" placeholder="파일이나 폴더 이름으로 찾기" aria-label="옮길 파일 찾기">
+      <div class="scroll moves"><table class="plain"><thead><tr><th>지금 위치</th><th>옮길 위치</th></tr></thead><tbody id="moves"></tbody></table></div>
+      <p class="note" id="moves-note"></p></section>
+    <section class="run"><h2>실행</h2><div id="run-box"></div></section>
+    <section><h2>실행 기록</h2><div id="history"></div></section>
+  </section>
+
+  <section id="view-cost" class="view" role="tabpanel" aria-labelledby="tab-cost" hidden>
+    <form id="sim" class="sim">
+      <label>사진 수 <input name="photos" type="number" min="1" max="10000000" step="1"></label>
+      <label>중복·연사로 줄어드는 비율 <output></output><input name="dedupe_rate" type="range" min="0" max="0.9" step="0.01"></label>
+      <label>재심사로 올라가는 비율 <output></output><input name="escalation_rate" type="range" min="0" max="1" step="0.01"></label>
+      <label>1차 모델 <select name="stage1"></select></label>
+      <label>2차 의견 모델 <select name="second"></select></label>
+      <label>재심사 모델 <select name="stage2"></select></label>
+      <label>단독 비교 모델 <select name="flagship"></select></label>
+      <label>단가 기준일 <input name="on" type="date"></label>
+      <label class="check"><input name="batch" type="checkbox" checked> Cascade에 Batch API 사용</label>
+      <p class="note" id="sim-source"></p>
+    </form>
+    <div id="cost-out"></div>
+  </section>
+
+  <section id="view-eval" class="view" role="tabpanel" aria-labelledby="tab-eval" hidden>
+    <div class="actions row"><button type="button" id="gold-draw">골드 표본 100장까지 뽑기</button><button type="button" id="calibrate">골드셋으로 신뢰도 보정</button><p class="note" id="gold-note"></p></div>
+    <div id="eval-out"></div>
+  </section>
+
+  <section id="view-export" class="view" role="tabpanel" aria-labelledby="tab-export" hidden>
+    <div class="exports">
+      <div><h2>CSV</h2><p>Excel에서 바로 열리는 표입니다.</p><button type="button" data-export="csv">CSV 저장</button></div>
+      <div><h2>JSONL</h2><p>한 줄에 사진 한 장입니다. 다른 도구로 넘길 때 씁니다.</p><button type="button" data-export="jsonl">JSONL 저장</button></div>
+      <div><h2>Hugging Face</h2><p>EXIF를 뺀 768px 이미지와 라벨을 ImageFolder 형식으로 만듭니다. 연사 묶음은 학습·평가 한쪽에만 들어갑니다.</p>
+        <label class="check"><input type="checkbox" id="reviewed-only"> 직접 확정한 사진만</label><button type="button" data-export="huggingface">데이터셋 폴더 만들기</button></div>
+    </div>
+    <p id="export-out" class="note" role="status"></p>
+  </section>
+</main>
+<div id="zoom" hidden role="dialog" aria-label="원본 확대"><img alt=""></div>
+<div id="toast" role="status" aria-live="polite"></div>
+<div id="tip" hidden></div>
+<script src="/studio.js"></script>
+</body>
+</html>

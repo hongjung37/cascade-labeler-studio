@@ -1,0 +1,136 @@
+from __future__ import annotations
+
+import json
+import shutil
+import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import numpy as np
+from PIL import Image, ImageFilter
+
+from cascade_studio.config import Workspace
+from cascade_studio.errors import StudioError
+from cascade_studio.imaging import hamming, make_thumbnail, phash64, sharpness_score
+from cascade_studio.stage0 import resolve_root
+from cascade_studio.synth import render
+from tests.cascade_helpers import StudioCase, save_photo, tree_hashes
+
+NOON = datetime(2025, 5, 1, 12, 0, 0)
+
+
+def score(image: Image.Image) -> float:
+    return sharpness_score(np.asarray(image.convert("L")))
+
+
+class SharpnessTests(unittest.TestCase):
+    def test_bokeh_background_is_not_blur(self) -> None:
+        """배경만 흐린 매크로 사진은 선명해야 하고, 전체를 흐리면 떨어져야 한다."""
+        photo = render("피규어", 3)
+        self.assertGreater(score(photo), 55)
+        self.assertLess(score(photo.filter(ImageFilter.GaussianBlur(3))), 42)
+
+    def test_motion_in_any_axis_is_detected(self) -> None:
+        pixels = np.asarray(render("코스프레", 4).convert("L"), np.float32)
+        for axis in (0, 1):
+            moved = np.mean([np.roll(pixels, k, axis=axis) for k in range(13)], axis=0)
+            self.assertLess(sharpness_score(moved), 42, f"axis={axis}")
+
+    def test_tiny_or_flat_image(self) -> None:
+        self.assertEqual(sharpness_score(np.zeros((10, 10), np.uint8)), 0.0)
+        self.assertEqual(sharpness_score(np.full((300, 300), 128, np.uint8)), 0.0)
+
+    def test_phash_survives_resize_and_recompression(self) -> None:
+        photo = render("음식", 9).convert("L")
+        self.assertLessEqual(hamming(phash64(photo), phash64(photo.resize((400, 267)))), 4)
+
+
+class ScanTests(StudioCase):
+    def test_scan_never_writes_to_photo_folder(self) -> None:
+        save_photo(self.root / "a.jpg", taken=NOON)
+        (self.root / "깨짐.jpg").write_bytes(b"\xff\xd8 broken")
+        before = tree_hashes(self.root)
+        report = self.scan()
+        self.assertEqual((report.analyzed, report.failed), (1, 1))
+        self.assertEqual(tree_hashes(self.root), before)
+
+    def test_exact_copy_and_burst_share_one_representative(self) -> None:
+        for shot in range(3):
+            save_photo(self.root / f"SG_{shot}.jpg", seed=7, jitter=shot, taken=NOON + timedelta(seconds=shot))
+        shutil.copy(self.root / "SG_0.jpg", self.root / "SG_0 (1).jpg")
+        save_photo(self.root / "other.jpg", "풍경", 8, taken=NOON)
+        report = self.scan()
+        self.assertEqual((report.duplicates, report.clusters, report.representatives), (1, 1, 2))
+        copy = self.photo("SG_0 (1).jpg")
+        self.assertEqual(copy["duplicate_of"], self.photo("SG_0.jpg")["id"])
+        self.assertEqual(copy["cluster_id"], self.photo("SG_2.jpg")["cluster_id"])
+
+    def test_similar_screens_are_not_merged(self) -> None:
+        """배치만 비슷하고 내용이 다른 화면은 같은 사진이 아니다."""
+        for seed in range(12):
+            save_photo(self.root / f"screen_{seed}.png", "스크린샷", seed)
+        self.assertEqual(self.scan().representatives, 12)
+
+    def test_representative_is_the_sharpest(self) -> None:
+        save_photo(self.root / "1.jpg", seed=7, defect="soft", taken=NOON)
+        save_photo(self.root / "2.jpg", seed=7, jitter=1, taken=NOON + timedelta(seconds=1))
+        self.scan()
+        self.assertEqual(self.photo("2.jpg")["is_rep"], 1)
+        self.assertEqual(self.photo("1.jpg")["is_rep"], 0)
+
+    def test_companions_follow_the_jpeg(self) -> None:
+        save_photo(self.root / "SG_1.jpg")
+        save_photo(self.root / "SG_1.png")
+        for name in ("SG_1.ARW", "SG_1.xmp", "SG_1.jpg.xmp", "혼자.ARW"):
+            (self.root / name).write_bytes(b"x")
+        report = self.scan()
+        self.assertEqual(json.loads(self.photo("SG_1.jpg")["companions"]), ["SG_1.ARW", "SG_1.jpg.xmp", "SG_1.xmp"])
+        self.assertEqual(json.loads(self.photo("SG_1.png")["companions"]), [])
+        self.assertEqual(report.raw_only, 1)
+
+    def test_rescan_is_incremental_and_invalidates_changed_content(self) -> None:
+        path = save_photo(self.root / "a.jpg")
+        self.scan()
+        photo_id = self.photo("a.jpg")["id"]
+        with self.store.tx() as db:
+            db.execute("INSERT INTO gold VALUES (?,'피규어','피규어/실내','A','human','t')", (photo_id,))
+        self.assertEqual(self.scan().unchanged, 1)
+        self.assertEqual(self.store.scalar("SELECT count(*) FROM gold"), 1)
+        save_photo(path, "음식", 99)
+        self.assertEqual(self.scan().analyzed, 1)
+        self.assertEqual(self.store.scalar("SELECT count(*) FROM gold"), 0)
+        path.unlink()
+        self.assertEqual(self.scan().removed, 1)
+
+    def test_workspace_must_be_outside_and_root_is_fixed(self) -> None:
+        with self.assertRaises(StudioError):
+            resolve_root(self.root, Workspace(self.root / "ws"))
+        self.scan()
+        other = self.tmp / "other"
+        other.mkdir()
+        self.root = other
+        with self.assertRaises(StudioError):
+            self.scan()
+
+    @unittest.skipUnless(hasattr(Path, "symlink_to"), "심볼릭 링크 없음")
+    def test_symlinks_are_skipped(self) -> None:
+        outside = save_photo(self.tmp / "outside" / "x.jpg")
+        try:
+            (self.root / "link.jpg").symlink_to(outside)
+            (self.root / "dir").symlink_to(outside.parent, target_is_directory=True)
+        except OSError:
+            self.skipTest("링크를 만들 권한 없음")
+        self.assertEqual(self.scan().found, 0)
+
+    def test_thumbnail_has_no_metadata(self) -> None:
+        source = save_photo(self.root / "gps.jpg", taken=NOON, gps=True)
+        self.scan()
+        self.assertEqual(self.photo("gps.jpg")["has_gps"], 1)
+        target = make_thumbnail(source, self.tmp / "t.jpg", 512)
+        with Image.open(target) as img:
+            self.assertEqual(max(img.size), 512)
+            self.assertEqual(len(img.getexif()), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

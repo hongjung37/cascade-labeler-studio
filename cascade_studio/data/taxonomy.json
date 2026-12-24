@@ -1,0 +1,27 @@
+{
+  "version": "photo-ko-1",
+  "categories": [
+    {"key": "피규어", "hint": "scale figure, Nendoroid, doll or toy as the main subject"},
+    {"key": "코스프레", "hint": "a real person wearing a character costume or wig"},
+    {"key": "인물", "hint": "ordinary people: family, friends, selfies, portraits without costume"},
+    {"key": "풍경", "hint": "landscape, city, travel scenery, architecture"},
+    {"key": "음식", "hint": "food or drink as the main subject"},
+    {"key": "동물", "hint": "pet or animal as the main subject"},
+    {"key": "문서", "hint": "photographed or scanned paper, receipt, whiteboard, printed test chart"},
+    {"key": "스크린샷", "hint": "captured screen of a phone, game or computer UI"},
+    {"key": "기타", "hint": "none of the above, or impossible to tell"}
+  ],
+  "folders": [
+    {"path": "피규어/실내", "category": "피규어", "hint": "indoor, desk, diorama or monitor backdrop"},
+    {"path": "피규어/야외", "category": "피규어", "hint": "outdoor figure snap"},
+    {"path": "코스프레/행사", "category": "코스프레", "hint": "event hall, photo line, crowd visible"},
+    {"path": "코스프레/개인촬영", "category": "코스프레", "hint": "controlled private shoot"},
+    {"path": "인물/일상", "category": "인물", "hint": "everyday people photo"},
+    {"path": "여행·풍경", "category": "풍경", "hint": "scenery"},
+    {"path": "음식", "category": "음식", "hint": "food"},
+    {"path": "동물", "category": "동물", "hint": "animals"},
+    {"path": "기록/문서", "category": "문서", "hint": "documents"},
+    {"path": "기록/스크린샷", "category": "스크린샷", "hint": "screenshots"},
+    {"path": "미분류", "category": "기타", "hint": "unclassified"}
+  ]
+}

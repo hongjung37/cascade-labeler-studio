@@ -1,0 +1,259 @@
+"""파일을 다루는 부분. 사진을 잃거나 덮어쓰는 경로가 없는지 확인한다."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from cascade_studio import executor, review
+from cascade_studio.errors import SafetyError
+from cascade_studio.executor import execute, list_manifests, undo
+from cascade_studio.planner import build_plan
+from tests.cascade_helpers import StudioCase, SyntheticCase, save_photo, tree_hashes
+
+
+class SyntheticSafetyTests(SyntheticCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.label_all()
+        self.before = tree_hashes(self.root)
+
+    def test_dry_run_changes_nothing(self) -> None:
+        plan = build_plan(self.store, self.config)
+        self.assertGreater(len(plan.groups), 10)
+        self.assertEqual(tree_hashes(self.root), self.before)
+
+    def test_move_keeps_every_byte_and_undo_restores_exactly(self) -> None:
+        folders = sorted(p.relative_to(self.root).as_posix() for p in self.root.rglob("*") if p.is_dir())
+        plan = build_plan(self.store, self.config)
+        report = execute(self.store, self.ws, plan, plan.digest)
+        self.assertEqual((report.done_files, report.failed), (plan.file_count, []))
+        after = tree_hashes(self.root)
+        self.assertEqual(sorted(after.values()), sorted(self.before.values()))
+        for group in plan.groups:
+            for item in group.files:
+                self.assertEqual(after[item.dst], self.before[item.src])
+        self.assertEqual(build_plan(self.store, self.config).groups, [], "옮긴 뒤 다시 계획하면 할 일이 없어야 한다")
+
+        result = undo(self.ws, report.manifest, self.store)
+        self.assertEqual(result.failed, [])
+        self.assertEqual(tree_hashes(self.root), self.before)
+        self.assertEqual(
+            sorted(p.relative_to(self.root).as_posix() for p in self.root.rglob("*") if p.is_dir()), folders
+        )
+        self.assertEqual(build_plan(self.store, self.config).digest, plan.digest, "DB도 원래대로여야 한다")
+        self.assertEqual(undo(self.ws, report.manifest, self.store).restored, 0)
+
+    def test_undo_works_without_database(self) -> None:
+        plan = build_plan(self.store, self.config)
+        report = execute(self.store, self.ws, plan, plan.digest)
+        self.store.close()
+        undo(self.ws, report.manifest)
+        self.assertEqual(tree_hashes(self.root), self.before)
+
+    def test_copy_mode_leaves_originals(self) -> None:
+        self.config.file_mode = "copy"
+        plan = build_plan(self.store, self.config)
+        report = execute(self.store, self.ws, plan, plan.digest)
+        after = tree_hashes(self.root)
+        self.assertEqual({k: after[k] for k in self.before}, self.before)
+        self.assertEqual(len(after), len(self.before) + plan.file_count)
+        undo(self.ws, report.manifest, self.store)
+        self.assertEqual(tree_hashes(self.root), self.before)
+
+    def test_approval_must_match_current_plan(self) -> None:
+        plan = build_plan(self.store, self.config)
+        for wrong in ("", "00000000", plan.digest[:7]):
+            with self.assertRaises(SafetyError):
+                execute(self.store, self.ws, plan, wrong)
+        self.config.date_subfolder = "month"
+        with self.assertRaises(SafetyError):
+            execute(self.store, self.ws, build_plan(self.store, self.config), plan.digest)
+        self.assertEqual(tree_hashes(self.root), self.before)
+
+    def test_crash_at_any_point_is_recoverable(self) -> None:
+        """기록 직후마다 프로세스가 죽었다고 가정하고 매니페스트만으로 복구한다."""
+
+        class Crash(BaseException):
+            pass
+
+        plan = build_plan(self.store, self.config)
+        plan.groups = plan.groups[:3]
+        original = executor._record
+        total = 1 + sum(2 * len(g.files) for g in plan.groups) + 8
+        for stop in range(2, total):
+            count = 0
+
+            def dying(log, entry, stop=stop):
+                nonlocal count
+                if entry["type"] == "aborted":
+                    raise Crash
+                original(log, entry)
+                count += 1
+                if count == stop:
+                    raise Crash
+
+            with mock.patch.object(executor, "_record", dying):
+                try:
+                    execute(self.store, self.ws, plan, plan.digest)
+                except Crash:
+                    pass
+            manifest = list_manifests(self.ws)[0]["id"]
+            result = undo(self.ws, manifest, self.store)
+            self.assertEqual(result.failed, [], f"stop={stop}")
+            self.assertEqual(tree_hashes(self.root), self.before, f"stop={stop}")
+            (self.ws.manifests / manifest).unlink()
+
+    def test_truncated_manifest_line(self) -> None:
+        plan = build_plan(self.store, self.config)
+        report = execute(self.store, self.ws, plan, plan.digest)
+        path = self.ws.manifests / report.manifest
+        lines = path.read_text(encoding="utf-8").splitlines()
+        path.write_text("\n".join(lines[:-1]) + "\n" + lines[-1][:12], encoding="utf-8")
+        undo(self.ws, report.manifest, self.store)
+        self.assertEqual(tree_hashes(self.root), self.before)
+
+    def test_second_run_is_locked_out(self) -> None:
+        plan = build_plan(self.store, self.config)
+        with executor._lock(self.ws), self.assertRaises(SafetyError):
+            execute(self.store, self.ws, plan, plan.digest)
+
+
+class SmallSafetyTests(StudioCase):
+    def confirm(self, rel: str, folder: str = "음식", grade: str = "A") -> None:
+        category = self.taxonomy.category_of(folder)
+        review.confirm(self.store, self.taxonomy, self.photo(rel)["id"], category, folder, grade)
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.config.date_subfolder = "none"
+
+    def test_name_collision_never_overwrites(self) -> None:
+        save_photo(self.root / "a" / "IMG.jpg", "음식", 1)
+        save_photo(self.root / "b" / "img.jpg", "음식", 50)
+        save_photo(self.root / "음식" / "IMG.jpg", "음식", 90)
+        for rel in ("a/IMG.xmp", "b/img.ARW"):
+            (self.root / rel).write_bytes(rel.encode())
+        self.scan()
+        for rel in ("a/IMG.jpg", "b/img.jpg"):
+            self.confirm(rel)
+        before = tree_hashes(self.root)
+        plan = build_plan(self.store, self.config)
+        self.assertEqual([[f.dst for f in g.files] for g in plan.groups],
+                         [["음식/IMG (2).jpg", "음식/IMG (2).xmp"], ["음식/img (3).jpg", "음식/img (3).ARW"]])  # fmt: skip
+        execute(self.store, self.ws, plan, plan.digest)
+        self.assertEqual(sorted(tree_hashes(self.root).values()), sorted(before.values()))
+
+    def test_target_appearing_after_plan_rolls_back_whole_group(self) -> None:
+        save_photo(self.root / "x.jpg", "음식", 1)
+        (self.root / "x.xmp").write_text("보정값", encoding="utf-8")
+        self.scan()
+        self.confirm("x.jpg")
+        for mode in ("move", "copy"):
+            self.config.file_mode = mode
+            plan = build_plan(self.store, self.config)
+            (self.root / "음식").mkdir(exist_ok=True)
+            intruder = self.root / "음식" / "x.xmp"
+            shutil.copy(self.root / "x.xmp", intruder)  # 내용까지 같아도 우리 파일이 아니다
+            before = tree_hashes(self.root)
+            report = execute(self.store, self.ws, plan, plan.digest)
+            self.assertEqual((report.done_files, len(report.failed)), (0, 1))
+            self.assertEqual(tree_hashes(self.root), before, mode)
+            undo(self.ws, report.manifest, self.store)
+            self.assertEqual(tree_hashes(self.root), before, f"{mode} undo")
+            intruder.unlink()
+
+    def test_edited_file_is_not_moved_and_edited_copy_is_not_deleted(self) -> None:
+        save_photo(self.root / "x.jpg", "음식", 1)
+        self.scan()
+        self.confirm("x.jpg")
+        plan = build_plan(self.store, self.config)
+        original = (self.root / "x.jpg").read_bytes()
+        (self.root / "x.jpg").write_bytes(original + b"edit")
+        self.assertEqual(execute(self.store, self.ws, plan, plan.digest).done_files, 0)
+        self.assertEqual(build_plan(self.store, self.config).held, {"스캔 뒤 사라지거나 바뀐 파일": 1})
+
+        self.scan()
+        self.confirm("x.jpg")
+        self.config.file_mode = "copy"
+        plan = build_plan(self.store, self.config)
+        report = execute(self.store, self.ws, plan, plan.digest)
+        copy = self.root / "음식" / "x.jpg"
+        copy.write_bytes(b"my retouch")
+        self.assertEqual(len(undo(self.ws, report.manifest, self.store).failed), 1)
+        self.assertEqual(copy.read_bytes(), b"my retouch")
+
+    def test_undo_brings_back_retouched_photo_without_losing_the_edit(self) -> None:
+        save_photo(self.root / "x.jpg", "음식", 1)
+        self.scan()
+        self.confirm("x.jpg")
+        plan = build_plan(self.store, self.config)
+        report = execute(self.store, self.ws, plan, plan.digest)
+        (self.root / "음식" / "x.jpg").write_bytes(b"retouched")
+        undo(self.ws, report.manifest, self.store)
+        self.assertEqual((self.root / "x.jpg").read_bytes(), b"retouched")
+
+    def test_undo_does_not_overwrite_new_file_at_old_place(self) -> None:
+        save_photo(self.root / "x.jpg", "음식", 1)
+        self.scan()
+        self.confirm("x.jpg")
+        plan = build_plan(self.store, self.config)
+        report = execute(self.store, self.ws, plan, plan.digest)
+        (self.root / "x.jpg").write_bytes(b"new photo")
+        self.assertEqual(len(undo(self.ws, report.manifest, self.store).failed), 1)
+        self.assertEqual((self.root / "x.jpg").read_bytes(), b"new photo")
+        self.assertTrue((self.root / "음식" / "x.jpg").exists())
+
+    def test_mock_labels_cannot_move_real_photos(self) -> None:
+        for seed in range(3):
+            save_photo(self.root / f"{seed}.jpg", seed=seed)
+        self.scan()
+        with self.store.tx() as db:
+            for row in self.store.rows("SELECT id FROM photos"):
+                db.execute("INSERT INTO decisions VALUES (?,'음식','음식','A','[]',0.9,'auto_s1',0,0,'[]',0,1,'t')", (row["id"],))
+        plan = build_plan(self.store, self.config)
+        self.assertTrue(plan.blockers)
+        with self.assertRaises(SafetyError):
+            execute(self.store, self.ws, plan, plan.digest)
+        for seed in range(3):
+            self.confirm(f"{seed}.jpg")
+        self.assertEqual(build_plan(self.store, self.config).blockers, [], "직접 확정한 사진은 옮길 수 있다")
+
+    def test_manifest_cannot_reach_outside(self) -> None:
+        for bad in ("../밖.jpg", "/etc/passwd"):
+            with self.assertRaises(SafetyError):
+                executor._inside(self.root, bad)
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        try:
+            os.symlink(outside, self.root / "link", target_is_directory=True)
+        except OSError:
+            self.skipTest("링크를 만들 권한 없음")
+        with self.assertRaises(SafetyError):
+            executor._inside(self.root, "link/x.jpg")
+        with self.assertRaises(SafetyError):
+            undo(self.ws, "../../nope.jsonl")
+
+    def test_held_photos_stay(self) -> None:
+        save_photo(self.root / "x.jpg", "음식", 1)
+        (self.root / "bad.jpg").write_bytes(b"nope")
+        self.scan()
+        self.assertEqual(build_plan(self.store, self.config).held, {"읽을 수 없는 파일": 1, "아직 라벨 없음": 1})
+
+
+class ManifestFormatTests(unittest.TestCase):
+    def test_aborted_and_rolled_back_are_not_undone(self) -> None:
+        rows = [{"type": "intent", "group": 0, "dst": "a"}, {"type": "done", "group": 0, "dst": "a"},
+                {"type": "intent", "group": 1, "dst": "b"}, {"type": "aborted", "group": 1, "dst": "b"},
+                {"type": "intent", "group": 2, "dst": "c"}, {"type": "rolled_back", "group": 2, "problems": []}]  # fmt: skip
+        live = executor._live_intents(json.loads(json.dumps(rows)))
+        self.assertEqual([(e["dst"], e["confirmed"]) for e in live], [("a", True)])
+        self.assertTrue(Path(executor.__file__).exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
