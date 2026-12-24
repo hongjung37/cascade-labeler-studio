@@ -5,6 +5,7 @@ import shutil
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 from PIL import Image, ImageFilter
@@ -12,7 +13,7 @@ from PIL import Image, ImageFilter
 from cascade_studio.config import Workspace
 from cascade_studio.errors import StudioError
 from cascade_studio.imaging import hamming, make_thumbnail, phash64, sharpness_score
-from cascade_studio.stage0 import resolve_root
+from cascade_studio.stage0 import resolve_root, walk_tree
 from cascade_studio.synth import render
 from tests.cascade_helpers import StudioCase, link_dir, save_photo, tree_hashes
 
@@ -128,7 +129,54 @@ class ScanTests(StudioCase):
         save_photo(self.tmp / "outside" / "x.jpg")
         link_dir(self.root / "밖", self.tmp / "outside")
         link_dir(self.root / "자기 자신", self.root)
-        self.assertEqual(self.scan().found, 1)
+        (self.tmp / "사라질 폴더").mkdir()
+        link_dir(self.root / "깨진 링크", self.tmp / "사라질 폴더")
+        (self.tmp / "사라질 폴더").rmdir()
+        (self.tmp / "outside" / "남의 것.lrcat").write_bytes(b"x")
+        report = self.scan()
+        self.assertEqual((report.found, report.unreadable_dirs, report.warnings), (1, 0, []))
+
+    def test_walk_tree_names_links_without_entering(self) -> None:
+        (self.root / "a" / "b").mkdir(parents=True)
+        (self.root / "a" / "b" / "c.txt").write_bytes(b"x")
+        (self.tmp / "outside").mkdir()
+        (self.tmp / "outside" / "x.txt").write_bytes(b"x")
+        link_dir(self.root / "밖", self.tmp / "outside")
+        link_dir(self.root / "a" / "위로", self.root)
+        found = {Path(e.path).relative_to(self.root).as_posix(): kind for e, kind in walk_tree(self.root)}
+        self.assertEqual(found, {"a": "dir", "a/b": "dir", "a/b/c.txt": "file", "밖": "other", "a/위로": "other"})
+
+    def test_catalog_inside_the_library_is_reported(self) -> None:
+        (self.root / ".숨김").mkdir()
+        (self.root / ".숨김" / "내 사진.LRCAT").write_bytes(b"x")
+        self.assertIn("Lightroom", "".join(self.scan().warnings))
+
+    def test_file_that_cannot_be_checked_does_not_stop_scan_or_lose_labels(self) -> None:
+        for name, seed in (("a.jpg", 1), ("b.jpg", 2)):
+            save_photo(self.root / name, seed=seed)
+        self.scan()
+        photo_id = self.photo("b.jpg")["id"]
+        with self.store.tx() as db:
+            db.execute("INSERT INTO gold VALUES (?,'피규어','피규어/실내','A','human','t')", (photo_id,))
+        real_stat, real_open = Path.stat, Path.open
+
+        def stat(path, **kwargs):
+            if path.name == "b.jpg":
+                raise PermissionError(13, "접근 거부")
+            return real_stat(path, **kwargs)
+
+        def opened(path, *args, **kwargs):
+            if path.name == "b.jpg":
+                raise PermissionError(13, "접근 거부")
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "stat", stat), mock.patch.object(Path, "open", opened):
+            report = self.scan()
+        self.assertEqual((report.found, report.failed, report.removed, report.unchanged), (2, 1, 0, 1))
+        self.assertEqual(self.photo("b.jpg")["status"], "error")
+        self.assertEqual(self.scan().analyzed, 1)
+        self.assertEqual((self.photo("b.jpg")["id"], self.photo("b.jpg")["status"]), (photo_id, "ok"))
+        self.assertEqual(self.store.scalar("SELECT count(*) FROM gold"), 1)
 
     def test_thumbnail_has_no_metadata(self) -> None:
         source = save_photo(self.root / "gps.jpg", taken=NOON, gps=True)

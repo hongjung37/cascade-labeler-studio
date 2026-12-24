@@ -13,20 +13,20 @@ import json
 import os
 import shutil
 import stat as statmod
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Any, TextIO
 
 from cascade_studio.config import Workspace
 from cascade_studio.errors import SafetyError
 from cascade_studio.imaging import sha256_file
-from cascade_studio.planner import Plan, PlanGroup
+from cascade_studio.planner import PART_SUFFIX, Plan, PlanGroup
+from cascade_studio.stage0 import is_link
 from cascade_studio.store import Store, loads
-
-PART_SUFFIX = ".cascade-part"
 
 
 @dataclass
@@ -75,10 +75,18 @@ def _record(log: TextIO, entry: dict[str, Any]) -> None:
 
 
 def _inside(root: Path, rel: str) -> Path:
-    """링크를 거쳐서라도 사진 폴더 밖을 가리키면 거부한다."""
+    """링크를 거쳐서라도 사진 폴더 밖을 가리키면 거부한다. 파일 자신이 링크여도 거부한다."""
     path = root / rel
-    if Path(rel).is_absolute() or ".." in Path(rel).parts or not path.parent.resolve().is_relative_to(root):
+    pure = PurePath(rel)
+    # Windows에서 \foo와 C:foo는 is_absolute()가 False지만 폴더 기준 상대 경로가 아니다
+    if pure.drive or pure.root or ".." in pure.parts or not path.parent.resolve().is_relative_to(root.resolve()):
         raise SafetyError(f"사진 폴더 밖을 가리키는 경로입니다: {rel}")
+    try:
+        linked = is_link(path)
+    except FileNotFoundError:  # 아직 없는 대상
+        linked = False
+    if linked:
+        raise SafetyError(f"링크라서 건드리지 않았습니다: {rel}")
     return path
 
 
@@ -108,8 +116,8 @@ def _remove_own(path: Path) -> None:
     try:
         os.unlink(path)
     except PermissionError:
-        mode = path.stat().st_mode
-        if os.name != "nt" or mode & statmod.S_IWRITE:
+        mode = path.lstat().st_mode  # 링크로 바뀌었더라도 가리키는 파일의 속성은 건드리지 않는다
+        if os.name != "nt" or mode & statmod.S_IWRITE or statmod.S_ISLNK(mode):
             raise
         os.chmod(path, mode | statmod.S_IWRITE)
         try:
@@ -123,7 +131,11 @@ def _copy_new(src: Path, dst: Path, sha: str) -> None:
     """임시 이름으로 복사해 검증한 뒤 제 이름을 붙인다. 중단돼도 반쪽 파일이 사진으로 남지 않는다."""
     part = dst.with_name(dst.name + PART_SUFFIX)
     try:
-        with src.open("rb") as reader, part.open("wb") as writer:
+        writer = part.open("xb")
+    except FileExistsError:  # 우리가 만든 것인지 알 수 없으니 덮어쓰지도 지우지도 않는다
+        raise SafetyError(f"임시 파일이 이미 있어 복사하지 않았습니다. 확인한 뒤 지워 주세요: {part.name}") from None
+    try:
+        with writer, src.open("rb") as reader:
             shutil.copyfileobj(reader, writer, 1 << 20)
             writer.flush()
             os.fsync(writer.fileno())
@@ -134,6 +146,15 @@ def _copy_new(src: Path, dst: Path, sha: str) -> None:
     finally:
         if os.path.lexists(part):
             _remove_own(part)
+
+
+def _manifest_name(workspace: Workspace, digest: str) -> str:
+    """목록을 이름으로 정렬하므로 이름순이 시간순이어야 한다. 겹치면 번호를 붙이지 않고 시계가 넘어가길 기다린다."""
+    while True:
+        name = f"{datetime.now():%Y%m%d-%H%M%S-%f}-{digest}.jsonl"
+        if not (workspace.manifests / name).exists():
+            return name
+        time.sleep(0.001)
 
 
 def execute(store: Store, workspace: Workspace, plan: Plan, approval: str) -> ExecutionReport:
@@ -152,7 +173,7 @@ def execute(store: Store, workspace: Workspace, plan: Plan, approval: str) -> Ex
             raise SafetyError("복사할 디스크 공간이 부족합니다.")
 
     with _lock(workspace):
-        name = f"{datetime.now():%Y%m%d-%H%M%S}-{plan.digest}.jsonl"
+        name = _manifest_name(workspace, plan.digest)
         report = ExecutionReport(name)
         with (workspace.manifests / name).open("x", encoding="utf-8", newline="\n") as log:
             _record(log, {"type": "header", "version": 1, "root": plan.root, "mode": plan.mode, "digest": plan.digest,
@@ -215,10 +236,12 @@ def _update_db(store: Store, photo_id: int, old: str, new: str, companions: list
 def _revert(root: Path, mode: str, entry: dict[str, Any], *, confirmed: bool) -> str | None:
     """한 파일을 되돌린다. None은 성공, 'already'는 할 일 없음, 그 밖은 실패 이유.
 
-    다른 프로그램이 파일을 잡고 있어도 나머지 파일은 계속 되돌리도록 OS 오류를 실패 이유로 바꾼다.
+    파일 하나가 잠겼거나 링크로 바뀌었어도 나머지는 계속 되돌리도록 오류를 실패 이유로 바꾼다.
     """
     try:
         return _revert_file(root, mode, entry, confirmed=confirmed)
+    except SafetyError as exc:
+        return str(exc)
     except OSError as exc:
         return exc.strerror or str(exc)
 

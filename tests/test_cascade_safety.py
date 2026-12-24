@@ -7,13 +7,14 @@ import os
 import shutil
 import stat
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
 from cascade_studio import executor, review
 from cascade_studio.errors import SafetyError
 from cascade_studio.executor import execute, list_manifests, undo
-from cascade_studio.planner import build_plan
+from cascade_studio.planner import PART_SUFFIX, WINDOWS_PATH_LIMIT, build_plan
 from tests.cascade_helpers import StudioCase, SyntheticCase, link_dir, save_photo, tree_hashes
 
 
@@ -204,7 +205,86 @@ class SmallSafetyTests(StudioCase):
                 self.assertEqual((result.restored, len(result.failed)), (1, 1), f"{mode} {busy}")
                 self.assertEqual(undo(self.ws, report.manifest, self.store).failed, [], f"{mode} {busy} 재시도")
                 self.assertEqual(tree_hashes(self.root), before, f"{mode} {busy}")
-                (self.ws.manifests / report.manifest).unlink()  # 같은 초에 다시 실행하면 이름이 겹친다
+
+    def test_runs_within_the_same_second_get_ordered_manifests(self) -> None:
+        save_photo(self.root / "x.jpg", "음식", 1)
+        self.scan()
+        self.confirm("x.jpg")
+        names = []
+        for _ in range(3):
+            plan = build_plan(self.store, self.config)
+            names.append(execute(self.store, self.ws, plan, plan.digest).manifest)
+            undo(self.ws, names[-1], self.store)
+        self.assertEqual([m["id"] for m in list_manifests(self.ws)], names[::-1], "최근 실행이 맨 위여야 한다")
+
+    def test_manifest_name_waits_when_the_clock_has_not_moved(self) -> None:
+        first, second = datetime(2026, 1, 1, 0, 0, 0, 1), datetime(2026, 1, 1, 0, 0, 0, 2)
+        with mock.patch.object(executor, "datetime") as clock:
+            clock.now.side_effect = [first, first, second]
+            taken = executor._manifest_name(self.ws, "abcd1234")
+            (self.ws.manifests / taken).touch()
+            self.assertGreater(executor._manifest_name(self.ws, "abcd1234"), taken)
+
+    def test_existing_part_file_is_not_touched(self) -> None:
+        save_photo(self.root / "x.jpg", "음식", 1)
+        self.scan()
+        self.confirm("x.jpg")
+        self.config.file_mode = "copy"
+        part = self.root / "음식" / f"x.jpg{PART_SUFFIX}"
+        part.parent.mkdir()
+        part.write_bytes(b"not ours")
+        before = tree_hashes(self.root)
+        plan = build_plan(self.store, self.config)
+        report = execute(self.store, self.ws, plan, plan.digest)
+        self.assertIn(part.name, report.failed[0]["error"])
+        self.assertEqual(tree_hashes(self.root), before)
+        part.unlink()
+        self.assertEqual(execute(self.store, self.ws, plan, plan.digest).failed, [])
+        self.assertFalse(part.exists(), "직접 만든 임시 파일은 남기지 않는다")
+
+    def test_plan_leaves_room_for_the_temporary_name(self) -> None:
+        room = WINDOWS_PATH_LIMIT - len(str(self.root / "음식" / ".jpg"))
+        name = "n" * room + ".jpg"  # 옮긴 뒤 경로가 정확히 한도에 닿는다
+        save_photo(self.root / name, "음식", 1)
+        self.scan()
+        self.confirm(name)
+        self.assertEqual(build_plan(self.store, self.config).blockers, [])
+        self.config.file_mode = "copy"
+        self.assertEqual(len(build_plan(self.store, self.config).blockers), 1)
+
+    def test_plan_stays_inside_the_library(self) -> None:
+        save_photo(self.root / "x.jpg", "음식", 1)
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        (outside / "남의 것.lrcat").write_bytes(b"x")
+        link_dir(self.root / "밖", outside)
+        link_dir(self.root / "자기 자신", self.root)
+        (self.root / "음식").mkdir()
+        link_dir(self.root / "음식" / "x.jpg", outside)  # 링크도 이름은 차지한다
+        self.scan()
+        self.confirm("x.jpg")
+        plan = build_plan(self.store, self.config)
+        self.assertEqual((plan.warnings, plan.groups[0].files[0].dst), ([], "음식/x (2).jpg"))
+
+    def test_folder_replaced_by_link_does_not_stop_undo(self) -> None:
+        for name, folder in (("x.jpg", "음식"), ("y.jpg", "피규어")):
+            save_photo(self.root / name, folder, ord(name[0]))
+        self.scan()
+        self.confirm("x.jpg")
+        self.confirm("y.jpg", "피규어/실내")
+        before = tree_hashes(self.root)
+        plan = build_plan(self.store, self.config)
+        report = execute(self.store, self.ws, plan, plan.digest)
+        last = plan.groups[-1].files[0].dst.split("/")[0]  # 되돌리기가 가장 먼저 만나는 폴더
+        (self.root / last).rename(self.tmp / "옮겨 감")
+        link_dir(self.root / last, self.tmp / "옮겨 감")
+        result = undo(self.ws, report.manifest, self.store)
+        self.assertEqual((result.restored, len(result.failed)), (1, 1))
+        self.assertTrue(os.path.lexists(self.root / last), "사용자가 만든 링크를 지우면 안 된다")
+        os.rmdir(self.root / last) if os.name == "nt" else (self.root / last).unlink()
+        (self.tmp / "옮겨 감").rename(self.root / last)
+        self.assertEqual(undo(self.ws, report.manifest, self.store).failed, [])
+        self.assertEqual(tree_hashes(self.root), before)
 
     def test_edited_file_is_not_moved_and_edited_copy_is_not_deleted(self) -> None:
         save_photo(self.root / "x.jpg", "음식", 1)
@@ -263,7 +343,8 @@ class SmallSafetyTests(StudioCase):
         self.assertEqual(build_plan(self.store, self.config).blockers, [], "직접 확정한 사진은 옮길 수 있다")
 
     def test_manifest_cannot_reach_outside(self) -> None:
-        for bad in ("../밖.jpg", "/etc/passwd"):
+        drive_relative = ("\\foo.jpg", f"{self.root.drive}foo.jpg") if os.name == "nt" else ()
+        for bad in ("../밖.jpg", "/etc/passwd", *drive_relative):
             with self.assertRaises(SafetyError):
                 executor._inside(self.root, bad)
         outside = self.tmp / "outside"
@@ -271,6 +352,10 @@ class SmallSafetyTests(StudioCase):
         link_dir(self.root / "link", outside)
         with self.assertRaises(SafetyError):
             executor._inside(self.root, "link/x.jpg")
+        with self.assertRaises(SafetyError):
+            executor._inside(self.root, "link")
+        link_dir(self.tmp / "alias", self.root)
+        executor._inside(self.tmp / "alias", "x.jpg")  # 폴더를 링크로 지정했어도 안쪽 파일은 다룬다
         with self.assertRaises(SafetyError):
             undo(self.ws, "../../nope.jsonl")
 

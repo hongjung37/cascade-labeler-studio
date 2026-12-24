@@ -58,39 +58,69 @@ class _Found:
     cloud: bool
 
 
-def _is_link(entry: os.DirEntry[str]) -> bool:
+def is_link(item: os.DirEntry[str] | Path) -> bool:
     """심볼릭 링크와 Windows 정션. 정션은 is_symlink()가 False라서 따로 본다(is_junction은 3.12부터).
 
     OneDrive 같은 클라우드 폴더도 reparse point이므로 정션 태그만 골라낸다.
     """
-    if entry.is_symlink():
+    if item.is_symlink():
         return True
-    return os.name == "nt" and entry.stat(follow_symlinks=False).st_reparse_tag == _JUNCTION_TAG  # type: ignore[attr-defined]
+    return os.name == "nt" and item.stat(follow_symlinks=False).st_reparse_tag == _JUNCTION_TAG  # type: ignore[attr-defined]
+
+
+def walk_tree(
+    root: Path, wanted: Callable[[os.DirEntry[str]], bool] | None = None, unreadable: Callable[[], None] | None = None
+) -> Iterator[tuple[os.DirEntry[str], str]]:
+    """root 아래의 모든 항목을 (항목, 종류)로 내준다. 종류는 dir, file, other(링크와 특수 파일).
+
+    링크는 이름만 내주고 들어가지 않는다. Path.rglob은 정션을 따라가 폴더 밖으로 나가거나 제자리를 맴돈다.
+    wanted가 거른 항목은 내주지도, 들어가지도 않는다. 읽지 못한 폴더는 unreadable로 알리고 계속한다.
+    """
+    stack = [str(root)]
+    while stack:
+        try:
+            entries = sorted(os.scandir(stack.pop()), key=lambda e: e.name)
+        except OSError:
+            if unreadable:
+                unreadable()
+            continue
+        for entry in entries:
+            if wanted and not wanted(entry):
+                continue
+            kind = "other"
+            try:
+                if not is_link(entry):
+                    if entry.is_dir(follow_symlinks=False):
+                        kind = "dir"
+                    elif entry.is_file(follow_symlinks=False):
+                        kind = "file"
+            except OSError:  # 폴더인지조차 알 수 없으므로 읽지 못한 폴더로 친다
+                if unreadable:
+                    unreadable()
+            if kind == "dir":
+                stack.append(entry.path)
+            yield entry, kind
 
 
 def _walk(root: Path, skip: Path, report: ScanReport) -> Iterator[_Found]:
-    stack = [root]
-    while stack:
-        folder = stack.pop()
-        try:
-            entries = sorted(os.scandir(folder), key=lambda e: e.name)
-        except OSError:
-            report.unreadable_dirs += 1
+    def wanted(entry: os.DirEntry[str]) -> bool:
+        return not entry.name.startswith((".", "$", "~")) and Path(entry.path) != skip
+
+    def unreadable() -> None:
+        report.unreadable_dirs += 1
+
+    for entry, kind in walk_tree(root, wanted, unreadable):
+        if kind != "file":
             continue
-        for entry in entries:
-            if entry.name.startswith((".", "$", "~")) or _is_link(entry):
-                continue
-            path = Path(entry.path)
-            if entry.is_dir(follow_symlinks=False):
-                if path != skip:
-                    stack.append(path)
-                continue
-            if not entry.is_file(follow_symlinks=False):
-                continue
+        path = Path(entry.path)
+        rel = path.relative_to(root).as_posix()
+        try:
             stat = path.stat()  # Windows의 DirEntry.stat은 크기·시각이 낡을 수 있다
-            attrs = getattr(stat, "st_file_attributes", 0)
-            rel = path.relative_to(root).as_posix()
-            yield _Found(rel, path, stat.st_size, stat.st_mtime_ns, bool(attrs & _CLOUD_ATTRS))
+        except OSError:  # 빼 버리면 사라진 사진으로 보고 라벨까지 지운다. 분석 단계가 읽기 실패로 남기게 넘긴다
+            yield _Found(rel, path, 0, 0, False)
+            continue
+        attrs = getattr(stat, "st_file_attributes", 0)
+        yield _Found(rel, path, stat.st_size, stat.st_mtime_ns, bool(attrs & _CLOUD_ATTRS))
 
 
 def resolve_root(root: Path | str, workspace: Workspace) -> Path:
@@ -222,7 +252,7 @@ def scan(
     report.clusters = store.scalar(
         "SELECT count(*) FROM (SELECT 1 FROM photos WHERE status='ok' GROUP BY cluster_id HAVING count(*) > 1)"
     )
-    if any(root.rglob("*.lrcat")):
+    if any(entry.name.lower().endswith(".lrcat") for entry, _ in walk_tree(root)):
         report.warnings.append(
             "Lightroom 카탈로그(.lrcat)가 있습니다. 여기서 파일을 옮기면 카탈로그의 연결이 끊깁니다."
         )

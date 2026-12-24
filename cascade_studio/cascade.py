@@ -200,9 +200,10 @@ class Cascade:
                                        (int(self.transport.is_mock),)))  # fmt: skip
 
     def committed(self) -> float:
-        """보냈지만 아직 정산되지 않은 작업의 예상 비용."""
+        """아직 정산되지 않은 작업의 예상 비용. 접수 여부가 불확실한 작업도 과금됐을 수 있어 포함한다."""
         return float(self.store.scalar(
-            "SELECT coalesce(sum(est_cost),0) FROM jobs WHERE status IN ('ready','submitted') AND is_mock=?",
+            """SELECT coalesce(sum(est_cost),0) FROM jobs
+               WHERE status IN ('ready','submitting','submitted','unknown') AND is_mock=?""",
             (int(self.transport.is_mock),)))  # fmt: skip
 
     def measured_tokens(self) -> dict[str, TokenEstimate]:
