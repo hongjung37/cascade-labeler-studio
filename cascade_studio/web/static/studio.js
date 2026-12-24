@@ -270,7 +270,7 @@
         button.textContent = `${verb} 중`;
         try {
           const r = await api("/api/execute", { approval: code.value });
-          toast(r.failed.length ? `${num(r.done_photos)}장 ${verb}, ${num(r.failed.length)}장 실패: ${r.failed[0].error}` : `${num(r.done_photos)}장을 ${verb}했습니다`, r.failed.length > 0);
+          toast(r.stranded.length ? `실패한 묶음의 파일 ${num(r.stranded.length)}개를 거두지 못해 새 위치에 남아 있습니다. 파일을 연 프로그램을 닫고 실행 기록에서 되돌려 주세요` : r.failed.length ? `${num(r.done_photos)}장 ${verb}, ${num(r.failed.length)}장 실패: ${r.failed[0].error}` : `${num(r.done_photos)}장을 ${verb}했습니다`, r.failed.length > 0);
         } finally { await loadPlan(); }
       });
       box.replaceChildren(el("p", {}, "계획을 확인했다면 승인 코드 ", el("code", { textContent: data.digest }), "를 입력해 주세요. 계획이 바뀌면 코드도 바뀝니다."), el("div", { className: "actions" }, code, button));
@@ -284,7 +284,7 @@
         await loadPlan();
         toast(r.failed.length ? `${num(r.restored)}개를 되돌렸고 ${num(r.failed.length)}개는 실패했습니다: ${r.failed[0].error}` : `${num(r.restored)}개 파일을 되돌렸습니다`, r.failed.length > 0);
       });
-      return el("div", { className: "history-row" }, el("span", { textContent: `${m.created_at.replace("T", " ")}, ${num(m.files)}개 파일 ${m.mode === "move" ? "이동" : "복사"}${m.complete ? "" : " (중단됨)"}` }), button);
+      return el("div", { className: "history-row" }, el("span", { textContent: `${m.created_at.replace("T", " ")}, ${num(m.files)}개 파일 ${m.mode === "move" ? "이동" : "복사"}${m.complete ? "" : " (중단됨)"}${m.stranded ? `, 실패한 묶음에서 남은 파일 ${num(m.stranded)}개` : ""}` }), button);
     }) : [el("p", { className: "note", textContent: "아직 실행한 적이 없습니다." })]));
   }
 

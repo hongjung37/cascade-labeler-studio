@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -11,10 +13,10 @@ from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
-from cascade_studio import executor, review
+from cascade_studio import cli, executor, review
 from cascade_studio.errors import SafetyError
 from cascade_studio.executor import execute, list_manifests, undo
-from cascade_studio.planner import PART_SUFFIX, WINDOWS_PATH_LIMIT, build_plan
+from cascade_studio.planner import PART_NAME_LENGTH, PART_SUFFIX, WINDOWS_PATH_LIMIT, build_plan, part_name
 from tests.cascade_helpers import StudioCase, SyntheticCase, link_dir, save_photo, tree_hashes
 
 
@@ -236,21 +238,130 @@ class SmallSafetyTests(StudioCase):
         before = tree_hashes(self.root)
         plan = build_plan(self.store, self.config)
         report = execute(self.store, self.ws, plan, plan.digest)
-        self.assertIn(part.name, report.failed[0]["error"])
+        self.assertEqual(report.failed, [], "남의 파일이 있어도 복사는 된다")
+        after = tree_hashes(self.root)
+        self.assertEqual(after.pop("음식/x.jpg"), before["x.jpg"])
+        self.assertEqual(after, before, "직접 만든 임시 파일은 남기지 않는다")
+        undo(self.ws, report.manifest, self.store)
         self.assertEqual(tree_hashes(self.root), before)
-        part.unlink()
+
+    def kill_while_copying(self, plan) -> str:
+        """복사 도중 프로세스가 죽은 상태를 만든다. 정리도 기록도 하지 못한다."""
+
+        class Crash(BaseException):
+            pass
+
+        def die(reader, writer, _size):
+            writer.write(reader.read(100))
+            raise Crash
+
+        original = executor._record
+
+        def record(log, entry):
+            if entry["type"] == "aborted":
+                raise Crash
+            original(log, entry)
+
+        with mock.patch.object(executor.shutil, "copyfileobj", die), \
+                mock.patch.object(executor, "_remove_own", side_effect=PermissionError(13, "사용 중")), \
+                mock.patch.object(executor, "_record", record), self.assertRaises(Crash):  # fmt: skip
+            execute(self.store, self.ws, plan, plan.digest)
+        self.assertEqual(len(list(self.root.rglob(f"*{PART_SUFFIX}"))), 1)
+        return list_manifests(self.ws)[0]["id"]
+
+    def test_killed_copy_can_be_retried_or_undone(self) -> None:
+        save_photo(self.root / "x.jpg", "음식", 1)
+        self.scan()
+        self.confirm("x.jpg")
+        self.config.file_mode = "copy"
+        before = tree_hashes(self.root)
+        plan = build_plan(self.store, self.config)
+
+        killed = self.kill_while_copying(plan)
+        self.assertEqual(undo(self.ws, killed, self.store).failed, [])
+        self.assertEqual(tree_hashes(self.root), before)
+        self.assertFalse((self.root / "음식").exists(), "임시 파일을 치워야 새로 만든 폴더도 지울 수 있다")
+
+        self.kill_while_copying(plan)
+        report = execute(self.store, self.ws, plan, plan.digest)
+        self.assertEqual((report.done_files, report.failed), (1, []))
+        self.assertEqual(tree_hashes(self.root), {**before, "음식/x.jpg": before["x.jpg"]})
+
+    def test_cleanup_failure_does_not_hide_the_real_error(self) -> None:
+        save_photo(self.root / "x.jpg", "음식", 1)
+        self.scan()
+        self.confirm("x.jpg")
+        self.config.file_mode = "copy"
+        plan = build_plan(self.store, self.config)
+        with mock.patch.object(executor.shutil, "copyfileobj", side_effect=OSError(28, "공간 부족")), \
+                mock.patch.object(executor, "_remove_own", side_effect=PermissionError(13, "사용 중")):  # fmt: skip
+            report = execute(self.store, self.ws, plan, plan.digest)
+        self.assertEqual(report.failed[0]["error"], "공간 부족")
+
+    def test_failed_rollback_is_reported(self) -> None:
+        """사진은 옮겼는데 RAW가 실패하고 사진도 되돌리지 못하면, 둘이 나뉜 것을 알려야 한다."""
+        save_photo(self.root / "x.jpg", "음식", 1)
+        (self.root / "x.arw").write_bytes(b"raw")
+        self.scan()
+        self.confirm("x.jpg")
+        self.ws.save_config(self.config)
+        before = tree_hashes(self.root)
+        plan = build_plan(self.store, self.config)
+        original = executor._rename_new
+
+        def busy(src, dst):
+            if src.name == "x.arw" or dst == self.root / "x.jpg":
+                raise PermissionError(13, "사용 중")
+            original(src, dst)
+
+        out = io.StringIO()
+        with mock.patch.object(executor, "_rename_new", busy), contextlib.redirect_stdout(out):
+            cli.main(["--workspace", str(self.ws.path), "execute", "--execute", "--approve", plan.digest])
+        self.assertIn("파일 1개를 거두지 못해", out.getvalue())
+        self.assertIn("음식/x.jpg: 사용 중", out.getvalue())
+        (run,) = list_manifests(self.ws)
+        self.assertEqual((run["stranded"], run["remaining"]), (1, 1))
+        self.assertEqual(undo(self.ws, run["id"], self.store).failed, [])
+        self.assertEqual(tree_hashes(self.root), before)
+        self.assertEqual(list_manifests(self.ws)[0]["stranded"], 0)
+
+    def test_plan_uses_the_real_place_of_a_linked_folder(self) -> None:
+        save_photo(self.root / "x.jpg", "음식", 1)
+        save_photo(self.root / "보관" / "x.jpg", "음식", 40)
+        link_dir(self.root / "음식", self.root / "보관")
+        self.scan()
+        self.confirm("x.jpg")
+        self.confirm("보관/x.jpg")
+        plan = build_plan(self.store, self.config)
+        self.assertEqual(([g.files[0].dst for g in plan.groups], plan.already), (["보관/x (2).jpg"], 1))
         self.assertEqual(execute(self.store, self.ws, plan, plan.digest).failed, [])
-        self.assertFalse(part.exists(), "직접 만든 임시 파일은 남기지 않는다")
+        self.assertEqual(self.scan().relocated, 0, "DB도 실제 위치를 가리켜야 한다")
+        plan = build_plan(self.store, self.config)
+        self.assertEqual((plan.groups, plan.already), ([], 2))
+
+    def test_plan_holds_photos_whose_folder_leads_outside(self) -> None:
+        for name, folder in (("x.jpg", "음식"), ("y.jpg", "피규어")):
+            save_photo(self.root / name, folder, ord(name[0]))
+        (self.tmp / "밖").mkdir()
+        link_dir(self.root / "음식", self.tmp / "밖")
+        self.scan()
+        self.confirm("x.jpg")
+        self.confirm("y.jpg", "피규어/실내")
+        plan = build_plan(self.store, self.config)
+        self.assertEqual(plan.held, {"옮길 폴더가 쓸 수 없는 링크(사진 폴더 밖 등)": 1})
+        self.assertEqual(execute(self.store, self.ws, plan, plan.digest).done_photos, 1, "나머지는 옮긴다")
 
     def test_plan_leaves_room_for_the_temporary_name(self) -> None:
-        room = WINDOWS_PATH_LIMIT - len(str(self.root / "음식" / ".jpg"))
-        name = "n" * room + ".jpg"  # 옮긴 뒤 경로가 정확히 한도에 닿는다
-        save_photo(self.root / name, "음식", 1)
-        self.scan()
-        self.confirm(name)
+        self.assertEqual(len(part_name()), PART_NAME_LENGTH)
+        room = PART_NAME_LENGTH - 1  # 옮길 폴더에 임시 이름보다 한 글자 적게 남긴다
+        self.root /= "d" * (WINDOWS_PATH_LIMIT - room - len(str(self.root / "음식")) - 2)
+        for name in ("x.jpg", "n" * (room - 4) + ".jpg"):  # 둘째는 옮긴 뒤 경로가 정확히 한도에 닿는다
+            save_photo(self.root / name, "음식", len(name))
+            self.scan()
+            self.confirm(name)
         self.assertEqual(build_plan(self.store, self.config).blockers, [])
         self.config.file_mode = "copy"
-        self.assertEqual(len(build_plan(self.store, self.config).blockers), 1)
+        self.assertIn("2개", build_plan(self.store, self.config).blockers[0])
 
     def test_plan_stays_inside_the_library(self) -> None:
         save_photo(self.root / "x.jpg", "음식", 1)

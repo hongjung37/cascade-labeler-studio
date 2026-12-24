@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import unittest
 from datetime import datetime, timedelta
@@ -10,9 +11,11 @@ from unittest import mock
 import numpy as np
 from PIL import Image, ImageFilter
 
+from cascade_studio import review
 from cascade_studio.config import Workspace
 from cascade_studio.errors import StudioError
 from cascade_studio.imaging import hamming, make_thumbnail, phash64, sharpness_score
+from cascade_studio.planner import build_plan
 from cascade_studio.stage0 import resolve_root, walk_tree
 from cascade_studio.synth import render
 from tests.cascade_helpers import StudioCase, link_dir, save_photo, tree_hashes
@@ -134,7 +137,35 @@ class ScanTests(StudioCase):
         (self.tmp / "사라질 폴더").rmdir()
         (self.tmp / "outside" / "남의 것.lrcat").write_bytes(b"x")
         report = self.scan()
-        self.assertEqual((report.found, report.unreadable_dirs, report.warnings), (1, 0, []))
+        self.assertEqual((report.found, report.unreadable_dirs), (1, 0))
+        self.assertEqual(report.skipped_links, ["깨진 링크", "밖", "자기 자신"])
+        self.assertEqual(len(report.warnings), 1, "링크 너머의 카탈로그는 알리지 않는다")
+        self.assertIn("깨진 링크, 밖, 자기 자신", report.warnings[0])
+
+    def test_folder_turned_into_link_keeps_labels(self) -> None:
+        """사진을 다른 드라이브로 옮기고 정션으로 이어 두면 사라진 사진이 아니다."""
+        save_photo(self.root / "a.jpg", seed=1)
+        save_photo(self.root / "2023" / "여행" / "b.jpg", seed=50)
+        self.scan()
+        photo_id = self.photo("2023/여행/b.jpg")["id"]
+        review.confirm(self.store, self.taxonomy, photo_id, "음식", "음식", "A")
+        with self.store.tx() as db:
+            db.execute("INSERT INTO gold VALUES (?,'음식','음식','A','human','t')", (photo_id,))
+        (self.root / "2023").rename(self.tmp / "다른 드라이브")
+        link_dir(self.root / "2023", self.tmp / "다른 드라이브")
+        for _ in range(2):
+            report = self.scan()
+            self.assertEqual((report.found, report.removed), (1, 0))
+            self.assertIn("1장은 라벨을 남겨", report.warnings[0])
+            self.assertEqual(self.photo("2023/여행/b.jpg")["status"], "linked")
+        plan = build_plan(self.store, self.config)
+        self.assertEqual((plan.groups, plan.held["링크로 연결된 위치에 있음"]), ([], 1))
+        os.rmdir(self.root / "2023") if os.name == "nt" else (self.root / "2023").unlink()
+        (self.tmp / "다른 드라이브").rename(self.root / "2023")
+        self.scan()
+        self.assertEqual((self.photo("2023/여행/b.jpg")["id"], self.photo("2023/여행/b.jpg")["status"]), (photo_id, "ok"))
+        for table in ("gold", "decisions"):
+            self.assertEqual(self.store.scalar(f"SELECT count(*) FROM {table}"), 1, table)
 
     def test_walk_tree_names_links_without_entering(self) -> None:
         (self.root / "a" / "b").mkdir(parents=True)
@@ -144,7 +175,7 @@ class ScanTests(StudioCase):
         link_dir(self.root / "밖", self.tmp / "outside")
         link_dir(self.root / "a" / "위로", self.root)
         found = {Path(e.path).relative_to(self.root).as_posix(): kind for e, kind in walk_tree(self.root)}
-        self.assertEqual(found, {"a": "dir", "a/b": "dir", "a/b/c.txt": "file", "밖": "other", "a/위로": "other"})
+        self.assertEqual(found, {"a": "dir", "a/b": "dir", "a/b/c.txt": "file", "밖": "link", "a/위로": "link"})
 
     def test_catalog_inside_the_library_is_reported(self) -> None:
         (self.root / ".숨김").mkdir()
@@ -172,9 +203,13 @@ class ScanTests(StudioCase):
 
         with mock.patch.object(Path, "stat", stat), mock.patch.object(Path, "open", opened):
             report = self.scan()
+            save_photo(self.root / "new" / "b.jpg", seed=3)
+            self.scan()
         self.assertEqual((report.found, report.failed, report.removed, report.unchanged), (2, 1, 0, 1))
-        self.assertEqual(self.photo("b.jpg")["status"], "error")
-        self.assertEqual(self.scan().analyzed, 1)
+        self.assertEqual(self.photo("new/b.jpg")["status"], "error", "처음 보는 사진은 읽기 실패로 남긴다")
+        self.assertEqual(self.photo("b.jpg")["status"], "ok", "전에 읽은 사진은 그대로 둔다")
+        report = self.scan()
+        self.assertEqual((report.analyzed, report.unchanged), (1, 2))
         self.assertEqual((self.photo("b.jpg")["id"], self.photo("b.jpg")["status"]), (photo_id, "ok"))
         self.assertEqual(self.store.scalar("SELECT count(*) FROM gold"), 1)
 

@@ -6,6 +6,7 @@ import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 from cascade_studio.adapters import LabelRequest, codec_for
 from cascade_studio.adapters.live import LiveTransport, read_jsonl
@@ -261,6 +262,32 @@ class PaidLabelTests(StudioCase):
         self.scan()
         self.assertEqual(self.photo("0b.jpg")["cluster_id"], self.photo("0.jpg")["id"])
         self.assertEqual(engine.pending_ids("s1a"), [])
+
+    def test_unreadable_moment_does_not_trigger_relabel(self) -> None:
+        """대표 사진을 잠깐 못 읽었다고 묶음의 다른 컷을 다시 사면 안 된다."""
+        for shot in (1, 2):
+            save_photo(self.root / f"0_{shot}.jpg", seed=3, jitter=shot, taken=self.noon + timedelta(seconds=shot))
+        self.scan()
+        engine = self.engine()
+        engine.run()
+        before = [tuple(r) for r in self.store.rows("SELECT id, cluster_id, is_rep, status FROM photos ORDER BY id")]
+        rep = self.store.one("SELECT rel_path FROM photos WHERE is_rep=1 AND rel_path LIKE '0%'")["rel_path"]
+        real_stat, real_open = Path.stat, Path.open
+
+        def blocked(real):
+            def call(path, *args, **kwargs):
+                if path.name == rep:
+                    raise PermissionError(13, "접근 거부")
+                return real(path, *args, **kwargs)
+            return call
+
+        with mock.patch.object(Path, "stat", blocked(real_stat)), mock.patch.object(Path, "open", blocked(real_open)):
+            self.assertEqual(self.scan().failed, 1)
+        engine.resolve()
+        after = [tuple(r) for r in self.store.rows("SELECT id, cluster_id, is_rep, status FROM photos ORDER BY id")]
+        self.assertEqual(after, before)
+        self.assertEqual(engine.pending_ids("s1a"), [])
+        self.assertEqual(self.store.scalar("SELECT count(*) FROM decisions"), 6)
 
     def test_interrupted_scan_blocks_sending(self) -> None:
         self.store.set_meta("scan_state", "running")

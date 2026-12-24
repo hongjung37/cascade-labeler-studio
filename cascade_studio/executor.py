@@ -24,7 +24,7 @@ from typing import Any, TextIO
 from cascade_studio.config import Workspace
 from cascade_studio.errors import SafetyError
 from cascade_studio.imaging import sha256_file
-from cascade_studio.planner import PART_SUFFIX, Plan, PlanGroup
+from cascade_studio.planner import Plan, PlanGroup, part_name
 from cascade_studio.stage0 import is_link
 from cascade_studio.store import Store, loads
 
@@ -35,6 +35,7 @@ class ExecutionReport:
     done_files: int = 0
     done_photos: int = 0
     failed: list[dict[str, str]] = field(default_factory=list)
+    stranded: list[dict[str, str]] = field(default_factory=list)  # 묶음이 실패했는데 제자리로 돌리지 못한 파일
 
 
 @dataclass
@@ -127,13 +128,9 @@ def _remove_own(path: Path) -> None:
             raise
 
 
-def _copy_new(src: Path, dst: Path, sha: str) -> None:
+def _copy_new(src: Path, dst: Path, part: Path, sha: str) -> None:
     """임시 이름으로 복사해 검증한 뒤 제 이름을 붙인다. 중단돼도 반쪽 파일이 사진으로 남지 않는다."""
-    part = dst.with_name(dst.name + PART_SUFFIX)
-    try:
-        writer = part.open("xb")
-    except FileExistsError:  # 우리가 만든 것인지 알 수 없으니 덮어쓰지도 지우지도 않는다
-        raise SafetyError(f"임시 파일이 이미 있어 복사하지 않았습니다. 확인한 뒤 지워 주세요: {part.name}") from None
+    writer = part.open("xb")
     try:
         with writer, src.open("rb") as reader:
             shutil.copyfileobj(reader, writer, 1 << 20)
@@ -143,9 +140,39 @@ def _copy_new(src: Path, dst: Path, sha: str) -> None:
         if sha256_file(part) != sha:
             raise SafetyError("복사한 파일의 내용이 원본과 다릅니다")
         _rename_new(part, dst)
-    finally:
-        if os.path.lexists(part):
+    except BaseException:
+        try:
             _remove_own(part)
+        except OSError:
+            pass  # 백신 등이 잡고 있으면 다음 실행이나 되돌리기가 기록을 보고 치운다. 원래 오류를 가리지 않는다
+        raise
+
+
+def _sweep_parts(root: Path, entries: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """끝내지 못한 복사가 남긴 임시 파일을 치운다. 이름이 실행마다 달라 기록에 있는 것은 우리 파일이다."""
+    done = {e["dst"] for e in entries if e["type"] == "done"}
+    problems = []
+    for rel in [e["part"] for e in entries if e["type"] == "intent" and "part" in e and e["dst"] not in done]:
+        try:
+            part = _inside(root, rel)
+            if part.is_file():
+                _remove_own(part)
+        except SafetyError as exc:
+            problems.append({"path": rel, "error": str(exc)})
+        except (OSError, RuntimeError) as exc:  # RuntimeError: Python 3.12까지 자기 자신을 도는 링크에서 난다
+            problems.append({"path": rel, "error": getattr(exc, "strerror", None) or str(exc)})
+    return problems
+
+
+def _sweep_earlier_runs(workspace: Workspace, root: str) -> None:
+    """못 치운 것은 이번 복사를 막지 않으므로 다음에 다시 시도한다."""
+    for path in workspace.manifests.glob("*.jsonl"):
+        try:
+            header, entries = read_manifest(path)
+        except SafetyError:
+            continue
+        if header["mode"] == "copy" and header["root"] == root:
+            _sweep_parts(Path(root), entries)
 
 
 def _manifest_name(workspace: Workspace, digest: str) -> str:
@@ -173,6 +200,7 @@ def execute(store: Store, workspace: Workspace, plan: Plan, approval: str) -> Ex
             raise SafetyError("복사할 디스크 공간이 부족합니다.")
 
     with _lock(workspace):
+        _sweep_earlier_runs(workspace, plan.root)
         name = _manifest_name(workspace, plan.digest)
         report = ExecutionReport(name)
         with (workspace.manifests / name).open("x", encoding="utf-8", newline="\n") as log:
@@ -202,12 +230,15 @@ def _run_group(
                     folder.mkdir()
             entry = {"type": "intent", "group": number, "photo_id": group.photo_id, "src": item.src, "dst": item.dst,
                      "sha256": sha, "size": item.size}  # fmt: skip
+            part = dst.with_name(part_name())
+            if mode == "copy":
+                entry["part"] = part.relative_to(root).as_posix()
             _record(log, entry)
             try:
                 if mode == "move":
                     _rename_new(src, dst)
                 else:
-                    _copy_new(src, dst, sha)
+                    _copy_new(src, dst, part, sha)
             except BaseException:
                 _record(log, {"type": "aborted", "group": number, "dst": item.dst})
                 raise
@@ -216,10 +247,13 @@ def _run_group(
     except (OSError, SafetyError) as exc:
         message = str(exc) if isinstance(exc, SafetyError) else (exc.strerror or str(exc))
         problems = [
-            p for e in reversed(finished) if (p := _revert(root, mode, e, confirmed=True)) not in (None, "already")
+            {"path": e["dst"], "error": p}
+            for e in reversed(finished)
+            if (p := _revert(root, mode, e, confirmed=True)) is not None and p != "already"
         ]
         _record(log, {"type": "rolled_back", "group": number, "error": message, "problems": problems})
         report.failed.append({"path": group.files[0].src, "error": message})
+        report.stranded.extend(problems)
         return
     report.done_files += len(group.files)
     report.done_photos += 1
@@ -295,10 +329,12 @@ def list_manifests(workspace: Workspace) -> list[dict[str, Any]]:
             continue
         undone = {e["intent"] for e in entries if e["type"] == "undone"}
         live = _live_intents(entries)
+        # 예전 매니페스트의 problems에는 이유만 있고 경로가 없다
+        stranded = {p["path"] for e in entries if e["type"] == "rolled_back" for p in e["problems"] if isinstance(p, dict)}
         out.append({
             "id": path.name, "created_at": header["created_at"], "mode": header["mode"], "root": header["root"],
             "files": len(live), "undone": len(undone), "remaining": sum(e["dst"] not in undone for e in live),
-            "complete": any(e["type"] == "footer" for e in entries),
+            "stranded": len(stranded - undone), "complete": any(e["type"] == "footer" for e in entries),
         })  # fmt: skip
     return out
 
@@ -343,6 +379,7 @@ def undo(workspace: Workspace, manifest: str, store: Store | None = None) -> Und
                 _record(log, {"type": "undone", "intent": entry["dst"]})
                 if store is not None and header["mode"] == "move":
                     _restore_db(store, entry["dst"], entry["src"])
+            report.failed.extend(_sweep_parts(root, entries))
             for made in reversed([e["path"] for e in entries if e["type"] == "mkdir"]):
                 try:
                     _inside(root, made).rmdir()  # 비어 있을 때만 성공한다
