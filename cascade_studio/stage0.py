@@ -9,7 +9,7 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import numpy as np
@@ -43,6 +43,7 @@ class ScanReport:
     unsupported: dict[str, int] = field(default_factory=dict)
     cloud_only: int = 0
     unreadable_dirs: int = 0
+    skipped_links: list[str] = field(default_factory=list)
     duplicates: int = 0
     clusters: int = 0
     representatives: int = 0
@@ -56,6 +57,7 @@ class _Found:
     size: int
     mtime_ns: int
     cloud: bool
+    unchecked: bool = False  # 크기와 시각을 확인하지 못함
 
 
 def is_link(item: os.DirEntry[str] | Path) -> bool:
@@ -71,7 +73,7 @@ def is_link(item: os.DirEntry[str] | Path) -> bool:
 def walk_tree(
     root: Path, wanted: Callable[[os.DirEntry[str]], bool] | None = None, unreadable: Callable[[], None] | None = None
 ) -> Iterator[tuple[os.DirEntry[str], str]]:
-    """root 아래의 모든 항목을 (항목, 종류)로 내준다. 종류는 dir, file, other(링크와 특수 파일).
+    """root 아래의 모든 항목을 (항목, 종류)로 내준다. 종류는 dir, file, link, other(특수 파일과 확인하지 못한 항목).
 
     링크는 이름만 내주고 들어가지 않는다. Path.rglob은 정션을 따라가 폴더 밖으로 나가거나 제자리를 맴돈다.
     wanted가 거른 항목은 내주지도, 들어가지도 않는다. 읽지 못한 폴더는 unreadable로 알리고 계속한다.
@@ -89,11 +91,12 @@ def walk_tree(
                 continue
             kind = "other"
             try:
-                if not is_link(entry):
-                    if entry.is_dir(follow_symlinks=False):
-                        kind = "dir"
-                    elif entry.is_file(follow_symlinks=False):
-                        kind = "file"
+                if is_link(entry):
+                    kind = "link"
+                elif entry.is_dir(follow_symlinks=False):
+                    kind = "dir"
+                elif entry.is_file(follow_symlinks=False):
+                    kind = "file"
             except OSError:  # 폴더인지조차 알 수 없으므로 읽지 못한 폴더로 친다
                 if unreadable:
                     unreadable()
@@ -110,14 +113,16 @@ def _walk(root: Path, skip: Path, report: ScanReport) -> Iterator[_Found]:
         report.unreadable_dirs += 1
 
     for entry, kind in walk_tree(root, wanted, unreadable):
-        if kind != "file":
-            continue
         path = Path(entry.path)
         rel = path.relative_to(root).as_posix()
+        if kind == "link":
+            report.skipped_links.append(rel)
+        if kind != "file":
+            continue
         try:
             stat = path.stat()  # Windows의 DirEntry.stat은 크기·시각이 낡을 수 있다
-        except OSError:  # 빼 버리면 사라진 사진으로 보고 라벨까지 지운다. 분석 단계가 읽기 실패로 남기게 넘긴다
-            yield _Found(rel, path, 0, 0, False)
+        except OSError:  # 빼 버리면 사라진 사진으로 보고 라벨까지 지운다. 읽기 실패로 세도록 표시해서 넘긴다
+            yield _Found(rel, path, 0, 0, False, unchecked=True)
             continue
         attrs = getattr(stat, "st_file_attributes", 0)
         yield _Found(rel, path, stat.st_size, stat.st_mtime_ns, bool(attrs & _CLOUD_ATTRS))
@@ -198,7 +203,9 @@ def scan(
     todo: list[_Found] = []
     for item in images:
         old = known.get(item.rel)
-        if item.cloud and config.skip_cloud_only:
+        if item.unchecked and old and old["status"] == "ok":
+            report.failed += 1  # 잠깐 못 읽은 것일 수 있다. 상태를 바꾸면 묶음 대표가 바뀌어 다시 과금된다
+        elif item.cloud and config.skip_cloud_only:
             report.cloud_only += 1
             _save_status(store, item, "cloud_only", "클라우드에만 있는 파일이라 내려받지 않고 건너뜀")
         elif old and (old["size"], old["mtime_ns"]) == (item.size, item.mtime_ns) and old["status"] == "ok":
@@ -232,6 +239,22 @@ def scan(
                 progress(done, len(todo))
 
     gone = [r["rel_path"] for r in store.rows("SELECT rel_path FROM photos") if r["rel_path"] not in present]
+    links = set(report.skipped_links)
+    linked = [rel for rel in gone if links.intersection((rel, *(p.as_posix() for p in PurePosixPath(rel).parents)))]
+    if linked:  # 사라진 것이 아니라 이제 링크 너머에 있다. 다루지는 않되 사람이 붙인 라벨은 남긴다
+        with store.tx() as db:
+            db.executemany(
+                """UPDATE photos SET status='linked', error='링크로 연결된 위치라 다루지 않음', is_rep=0, cluster_id=NULL,
+                   duplicate_of=NULL WHERE rel_path=?""",
+                [(rel,) for rel in linked],
+            )
+        gone = sorted(set(gone) - set(linked))
+    if links:
+        shown = ", ".join(report.skipped_links[:3]) + (" 등" if len(links) > 3 else "")
+        report.warnings.append(
+            f"링크(심볼릭 링크, 정션) {len(links):,}개는 따라가지 않았습니다: {shown}. 링크 너머의 사진은 스캔하지 않습니다."
+            + (f" 전에 스캔한 {len(linked):,}장은 라벨을 남겨 두고 정리 대상에서 뺐습니다." if linked else "")
+        )
     if gone and report.unreadable_dirs:
         report.warnings.append("읽지 못한 폴더가 있어 사라진 파일을 목록에서 지우지 않았습니다.")
     else:

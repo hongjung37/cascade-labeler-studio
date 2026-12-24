@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import secrets
 from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
@@ -15,8 +16,9 @@ from cascade_studio.stage0 import library_root, walk_tree
 from cascade_studio.store import Store, loads
 
 WINDOWS_PATH_LIMIT = 259
-PART_SUFFIX = ".cascade-part"  # 복사하는 동안 쓰는 임시 이름
+PART_SUFFIX = ".cascade-part"
 SYNTHETIC_MARKER = ".cascade_synthetic"
+PART_NAME_LENGTH = 16 + len(PART_SUFFIX)  # 복사하는 동안 대상 폴더에 두는 임시 파일. part_name() 참고
 _CLOUD_HINTS = ("google drive", "googledrive", "my drive", "내 드라이브", "onedrive", "dropbox", "icloud")
 
 
@@ -83,6 +85,31 @@ def target_folder(row: Any, config: StudioConfig) -> str:
     return folder
 
 
+def part_name() -> str:
+    """원래 이름과 무관한 짧은 임시 이름. 실행마다 달라서 기록에 있는 것은 우리가 만든 파일이다."""
+    return secrets.token_hex(8) + PART_SUFFIX
+
+
+def _real_folder(root: Path, folder: str, links: set[str]) -> str | None:
+    """대상 폴더가 링크를 거치면 실제 위치로 바꾼다. 사진 폴더 밖이거나 알 수 없으면 None.
+
+    링크 경로를 그대로 쓰면 이름이 겹치는지, 이미 제자리인지 알 수 없다. 스캔도 실제 위치로만 기록한다.
+    """
+
+    def crosses_link(path: PurePosixPath) -> bool:
+        return any(p.as_posix().casefold() in links for p in (path, *path.parents))
+
+    if not crosses_link(PurePosixPath(folder)):
+        return folder
+    try:
+        real = PurePosixPath((root / folder).resolve().relative_to(root.resolve()).as_posix())
+    except (OSError, RuntimeError, ValueError):  # 읽을 수 없음, 자기 자신을 도는 링크, 사진 폴더 밖
+        return None
+    if crosses_link(real):
+        return None
+    return "" if real == PurePosixPath(".") else real.as_posix()
+
+
 def build_plan(store: Store, config: StudioConfig) -> Plan:
     root = library_root(store)
     plan = Plan(str(root), config.file_mode)
@@ -92,9 +119,12 @@ def build_plan(store: Store, config: StudioConfig) -> Plan:
         """SELECT p.*, d.category, d.folder, d.grade, d.needs_review, d.source, d.is_mock
            FROM photos p LEFT JOIN decisions d ON d.photo_id = p.id ORDER BY p.rel_path"""
     )
-    taken = {Path(entry.path).relative_to(root).as_posix().casefold() for entry, _ in walk_tree(root)}
+    found = [(Path(entry.path).relative_to(root).as_posix().casefold(), kind) for entry, kind in walk_tree(root)]
+    taken = {name for name, _ in found}
+    links = {name for name, kind in found if kind == "link"}
+    real_folders: dict[str, str | None] = {}
     has_catalog = any(name.endswith(".lrcat") for name in taken)
-    longest = WINDOWS_PATH_LIMIT - (len(PART_SUFFIX) if plan.mode == "copy" else 0)
+    part_length = PART_NAME_LENGTH if plan.mode == "copy" else 0  # 이름이 짧아도 임시 파일이 들어갈 자리는 있어야 한다
     held: Counter[str] = Counter()
     before: Counter[str] = Counter()
     after: Counter[str] = Counter()
@@ -109,6 +139,8 @@ def build_plan(store: Store, config: StudioConfig) -> Plan:
             reason = "읽을 수 없는 파일"
         elif row["status"] == "cloud_only":
             reason = "클라우드에만 있음"
+        elif row["status"] == "linked":
+            reason = "링크로 연결된 위치에 있음"
         elif row["category"] is None:
             reason = "아직 라벨 없음"
         elif row["needs_review"]:
@@ -117,7 +149,14 @@ def build_plan(store: Store, config: StudioConfig) -> Plan:
             held[reason] += 1
             after[here] += 1
             continue
-        folder = target_folder(row, config)
+        wanted_folder = target_folder(row, config)
+        if wanted_folder not in real_folders:
+            real_folders[wanted_folder] = _real_folder(root, wanted_folder, links)
+        folder = real_folders[wanted_folder]
+        if folder is None:
+            held["옮길 폴더가 쓸 수 없는 링크(사진 폴더 밖 등)"] += 1
+            after[here] += 1
+            continue
         if here.casefold() == folder.casefold():
             plan.already += 1
             after[here] += 1
@@ -138,12 +177,13 @@ def build_plan(store: Store, config: StudioConfig) -> Plan:
         stem = rel.stem
         suffix = ""
         for number in range(2, 10_000):  # 이름이 겹치면 덮어쓰지 않고 묶음 전체에 같은 번호를 붙인다
-            wanted = [f"{folder}/{stem}{suffix}{name[len(stem) :]}" for name in names]
+            wanted = [(PurePosixPath(folder) / f"{stem}{suffix}{name[len(stem) :]}").as_posix() for name in names]
             if not any(w.casefold() in taken for w in wanted):
                 break
             suffix = f" ({number})"
         taken.update(w.casefold() for w in wanted)
-        long_paths += sum(len(str(root / w)) > longest for w in wanted)
+        room = WINDOWS_PATH_LIMIT - len(str(root / folder)) - 1
+        long_paths += sum(max(len(PurePosixPath(w).name), part_length) > room for w in wanted)
         files = tuple(
             FileOp(s.as_posix(), w, st.st_size, st.st_mtime_ns, row["sha256"] if i == 0 else None)
             for i, (s, w, st) in enumerate(zip(sources, wanted, stats, strict=True))

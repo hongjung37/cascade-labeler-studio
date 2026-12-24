@@ -201,6 +201,11 @@ def cmd_execute(app: App) -> None:
     print(f"사진 {r.done_photos:,}장, 파일 {r.done_files:,}개 완료, 실패 {len(r.failed):,}건")
     for f in r.failed[:10]:
         print(f"  {f['path']}: {f['error']}")
+    if r.stranded:
+        print(f"주의: 실패한 묶음의 파일 {len(r.stranded):,}개를 거두지 못해 새 위치에 남아 있습니다.")
+        for f in r.stranded:
+            print(f"  {f['path']}: {f['error']}")
+        print("파일을 열어 둔 프로그램을 닫고 아래 명령으로 이 실행을 되돌려 주세요.")
     print(f"되돌리려면: undo {r.manifest}")
 
 
@@ -208,7 +213,8 @@ def cmd_undo(app: App) -> None:
     if not app.args.manifest:
         found = list_manifests(app.ws)
         for m in found:
-            print(f"{m['id']}  {m['created_at']}  파일 {m['files']:,}개, 되돌릴 수 있는 파일 {m['remaining']:,}개")
+            split = f", 실패한 묶음에서 남은 파일 {m['stranded']:,}개" if m["stranded"] else ""
+            print(f"{m['id']}  {m['created_at']}  파일 {m['files']:,}개, 되돌릴 수 있는 파일 {m['remaining']:,}개{split}")
         if not found:
             print("실행 기록이 없습니다.")
         return

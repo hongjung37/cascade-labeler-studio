@@ -91,14 +91,16 @@ Gemini 3.8 Flash는 2027년 1월 1일에 단가가 두 배가 됩니다. 기본 
 
 ## 테스트
 
-전체 테스트는 95개이고 실패는 없습니다. PR을 올리거나 `main`에 푸시할 때마다 GitHub Actions가 Linux와 Windows에서 다시 돌립니다.
+전체 테스트는 102개입니다. PR을 올리거나 `main`에 푸시할 때마다 GitHub Actions가 Linux와 Windows에서 다시 돌립니다.
 
-| 환경 | Python | 통과 | 건너뜀 |
-| :-- | :-- | --: | --: |
-| GitHub Actions, Ubuntu 26.04 | 3.10, 3.13 | 94 | 1 |
-| GitHub Actions, Windows Server 2025 | 3.10, 3.13 | 95 | 0 |
-| Windows 11 PC | 3.10, 3.13 | 94 | 1 |
+| 환경 | Python | 테스트 | 통과 | 건너뜀 |
+| :-- | :-- | --: | --: | --: |
+| Windows 11 PC | 3.13 | 102 | 101 | 1 |
+| Windows 11 PC | 3.10 | 95 | 94 | 1 |
+| GitHub Actions, Ubuntu 26.04 | 3.10, 3.13 | 95 | 94 | 1 |
+| GitHub Actions, Windows Server 2025 | 3.10, 3.13 | 95 | 95 | 0 |
 
+- 테스트가 95개인 줄은 링크, 롤백 안내, 임시 파일 처리를 고치기 전의 결과입니다.
 - Linux에서 건너뛴 것은 열린 파일 때문에 되돌리기가 막히는 경우의 테스트입니다. Windows에서만 생기는 상황입니다.
 - Windows 11 PC에서 건너뛴 것은 심볼릭 링크 테스트입니다. 링크를 만들 권한이 없는 계정이라 실행되지 않았고, GitHub Actions에서는 네 환경 모두 통과했습니다.
 
