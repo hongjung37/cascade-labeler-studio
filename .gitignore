@@ -8,6 +8,9 @@ outputs/
 *.sqlite3
 *.sqlite3-*
 
+# 로컬 절대 경로가 들어 있는 개인 설정
+.claude/
+
 .venv/
 __pycache__/
 *.py[cod]

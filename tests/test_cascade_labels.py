@@ -300,7 +300,13 @@ class DeliveryTests(StudioCase):
             engine.advance()
         self.assertEqual(self.store.scalar("SELECT status FROM jobs"), "unknown")
         self.assertEqual(engine.pending_ids("s1a"), [])
+        cost = self.store.scalar("SELECT est_cost FROM jobs")
+        self.assertGreater(cost, 0)
+        for status in ("unknown", "submitting"):  # 이미 과금됐을 수 있으니 예산에서 빼 둔다
+            engine._set_job(1, status, None)
+            self.assertEqual(engine.committed(), cost, status)
         engine.settle_job(1, retry=False)
+        self.assertEqual(engine.committed(), 0)
         self.assertEqual(len(engine.pending_ids("s1a")), 3)
 
     def test_ingest_is_idempotent_and_ignores_strangers(self) -> None:

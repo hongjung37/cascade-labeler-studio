@@ -11,10 +11,11 @@ from typing import Any
 
 from cascade_studio.config import StudioConfig
 from cascade_studio.schema import check_folder_path
-from cascade_studio.stage0 import library_root
+from cascade_studio.stage0 import library_root, walk_tree
 from cascade_studio.store import Store, loads
 
 WINDOWS_PATH_LIMIT = 259
+PART_SUFFIX = ".cascade-part"  # 복사하는 동안 쓰는 임시 이름
 SYNTHETIC_MARKER = ".cascade_synthetic"
 _CLOUD_HINTS = ("google drive", "googledrive", "my drive", "내 드라이브", "onedrive", "dropbox", "icloud")
 
@@ -91,7 +92,9 @@ def build_plan(store: Store, config: StudioConfig) -> Plan:
         """SELECT p.*, d.category, d.folder, d.grade, d.needs_review, d.source, d.is_mock
            FROM photos p LEFT JOIN decisions d ON d.photo_id = p.id ORDER BY p.rel_path"""
     )
-    taken = {p.relative_to(root).as_posix().casefold() for p in root.rglob("*")}
+    taken = {Path(entry.path).relative_to(root).as_posix().casefold() for entry, _ in walk_tree(root)}
+    has_catalog = any(name.endswith(".lrcat") for name in taken)
+    longest = WINDOWS_PATH_LIMIT - (len(PART_SUFFIX) if plan.mode == "copy" else 0)
     held: Counter[str] = Counter()
     before: Counter[str] = Counter()
     after: Counter[str] = Counter()
@@ -140,7 +143,7 @@ def build_plan(store: Store, config: StudioConfig) -> Plan:
                 break
             suffix = f" ({number})"
         taken.update(w.casefold() for w in wanted)
-        long_paths += sum(len(str(root / w)) > WINDOWS_PATH_LIMIT for w in wanted)
+        long_paths += sum(len(str(root / w)) > longest for w in wanted)
         files = tuple(
             FileOp(s.as_posix(), w, st.st_size, st.st_mtime_ns, row["sha256"] if i == 0 else None)
             for i, (s, w, st) in enumerate(zip(sources, wanted, stats, strict=True))
@@ -149,13 +152,13 @@ def build_plan(store: Store, config: StudioConfig) -> Plan:
         after[folder] += 1
 
     plan.held, plan.before, plan.after = dict(held), dict(before), dict(after)
-    _add_warnings(plan, root, rows, long_paths)
+    _add_warnings(plan, root, has_catalog, long_paths)
     return plan
 
 
-def _add_warnings(plan: Plan, root: Path, rows: list[Any], long_paths: int) -> None:
+def _add_warnings(plan: Plan, root: Path, has_catalog: bool, long_paths: int) -> None:
     moving = plan.mode == "move"
-    if moving and next(root.rglob("*.lrcat"), None):
+    if moving and has_catalog:
         plan.warnings.append("Lightroom 카탈로그가 이 폴더에 있습니다. 옮기면 카탈로그에서 사진 연결이 끊깁니다.")
     elif moving and any(f.src.lower().endswith(".xmp") for g in plan.groups for f in g.files):
         plan.warnings.append(
