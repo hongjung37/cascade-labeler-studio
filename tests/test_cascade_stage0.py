@@ -14,7 +14,7 @@ from cascade_studio.errors import StudioError
 from cascade_studio.imaging import hamming, make_thumbnail, phash64, sharpness_score
 from cascade_studio.stage0 import resolve_root
 from cascade_studio.synth import render
-from tests.cascade_helpers import StudioCase, save_photo, tree_hashes
+from tests.cascade_helpers import StudioCase, link_dir, save_photo, tree_hashes
 
 NOON = datetime(2025, 5, 1, 12, 0, 0)
 
@@ -121,6 +121,14 @@ class ScanTests(StudioCase):
         except OSError:
             self.skipTest("링크를 만들 권한 없음")
         self.assertEqual(self.scan().found, 0)
+
+    def test_linked_folders_are_skipped(self) -> None:
+        """Windows 정션은 is_symlink()가 False다. 따라가면 폴더 밖 사진이나 같은 사진이 여러 번 잡힌다."""
+        save_photo(self.root / "a.jpg")
+        save_photo(self.tmp / "outside" / "x.jpg")
+        link_dir(self.root / "밖", self.tmp / "outside")
+        link_dir(self.root / "자기 자신", self.root)
+        self.assertEqual(self.scan().found, 1)
 
     def test_thumbnail_has_no_metadata(self) -> None:
         source = save_photo(self.root / "gps.jpg", taken=NOON, gps=True)

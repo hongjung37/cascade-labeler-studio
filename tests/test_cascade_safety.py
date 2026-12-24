@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -13,7 +14,7 @@ from cascade_studio import executor, review
 from cascade_studio.errors import SafetyError
 from cascade_studio.executor import execute, list_manifests, undo
 from cascade_studio.planner import build_plan
-from tests.cascade_helpers import StudioCase, SyntheticCase, save_photo, tree_hashes
+from tests.cascade_helpers import StudioCase, SyntheticCase, link_dir, save_photo, tree_hashes
 
 
 class SyntheticSafetyTests(SyntheticCase):
@@ -167,6 +168,44 @@ class SmallSafetyTests(StudioCase):
             self.assertEqual(tree_hashes(self.root), before, f"{mode} undo")
             intruder.unlink()
 
+    def test_readonly_photos_survive_round_trip(self) -> None:
+        """Windows는 읽기 전용 파일을 지우지 못한다. 복사본을 거두지 못해 되돌리기가 멈추면 안 된다."""
+        source = save_photo(self.root / "x.jpg", "음식", 1)
+        source.chmod(stat.S_IREAD)
+        self.addCleanup(lambda: [p.chmod(stat.S_IWRITE | stat.S_IREAD) for p in self.root.rglob("*.jpg")])
+        self.scan()
+        self.confirm("x.jpg")
+        before = tree_hashes(self.root)
+        for mode in ("move", "copy"):
+            self.config.file_mode = mode
+            plan = build_plan(self.store, self.config)
+            report = execute(self.store, self.ws, plan, plan.digest)
+            self.assertEqual(report.failed, [], mode)
+            self.assertEqual(undo(self.ws, report.manifest, self.store).failed, [], mode)
+            self.assertEqual(tree_hashes(self.root), before, mode)
+            self.assertFalse(source.stat().st_mode & stat.S_IWRITE, "원본의 읽기 전용 속성은 그대로여야 한다")
+
+    @unittest.skipUnless(os.name == "nt", "열린 파일을 지울 수 없는 것은 Windows뿐")
+    def test_file_in_use_does_not_stop_undo(self) -> None:
+        for name in ("x.jpg", "y.jpg"):
+            save_photo(self.root / name, "음식", ord(name[0]))
+        self.scan()
+        for name in ("x.jpg", "y.jpg"):
+            self.confirm(name)
+        before = tree_hashes(self.root)
+        for mode in ("move", "copy"):
+            for busy in ("x.jpg", "y.jpg"):
+                self.config.file_mode = mode
+                plan = build_plan(self.store, self.config)
+                report = execute(self.store, self.ws, plan, plan.digest)
+                moved = next(f.dst for g in plan.groups for f in g.files if f.src == busy)
+                with (self.root / moved).open("rb"):
+                    result = undo(self.ws, report.manifest, self.store)
+                self.assertEqual((result.restored, len(result.failed)), (1, 1), f"{mode} {busy}")
+                self.assertEqual(undo(self.ws, report.manifest, self.store).failed, [], f"{mode} {busy} 재시도")
+                self.assertEqual(tree_hashes(self.root), before, f"{mode} {busy}")
+                (self.ws.manifests / report.manifest).unlink()  # 같은 초에 다시 실행하면 이름이 겹친다
+
     def test_edited_file_is_not_moved_and_edited_copy_is_not_deleted(self) -> None:
         save_photo(self.root / "x.jpg", "음식", 1)
         self.scan()
@@ -229,10 +268,7 @@ class SmallSafetyTests(StudioCase):
                 executor._inside(self.root, bad)
         outside = self.tmp / "outside"
         outside.mkdir()
-        try:
-            os.symlink(outside, self.root / "link", target_is_directory=True)
-        except OSError:
-            self.skipTest("링크를 만들 권한 없음")
+        link_dir(self.root / "link", outside)
         with self.assertRaises(SafetyError):
             executor._inside(self.root, "link/x.jpg")
         with self.assertRaises(SafetyError):

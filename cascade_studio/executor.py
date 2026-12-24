@@ -12,6 +12,7 @@ import errno
 import json
 import os
 import shutil
+import stat as statmod
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -102,6 +103,22 @@ def _rename_new(src: Path, dst: Path) -> None:
     os.rename(src, dst)
 
 
+def _remove_own(path: Path) -> None:
+    """우리가 만든 복사본만 지운다. Windows는 읽기 전용 파일을 지우지 못하므로 그 속성을 먼저 푼다."""
+    try:
+        os.unlink(path)
+    except PermissionError:
+        mode = path.stat().st_mode
+        if os.name != "nt" or mode & statmod.S_IWRITE:
+            raise
+        os.chmod(path, mode | statmod.S_IWRITE)
+        try:
+            os.unlink(path)
+        except OSError:
+            os.chmod(path, mode)
+            raise
+
+
 def _copy_new(src: Path, dst: Path, sha: str) -> None:
     """임시 이름으로 복사해 검증한 뒤 제 이름을 붙인다. 중단돼도 반쪽 파일이 사진으로 남지 않는다."""
     part = dst.with_name(dst.name + PART_SUFFIX)
@@ -115,7 +132,8 @@ def _copy_new(src: Path, dst: Path, sha: str) -> None:
             raise SafetyError("복사한 파일의 내용이 원본과 다릅니다")
         _rename_new(part, dst)
     finally:
-        part.unlink(missing_ok=True)
+        if os.path.lexists(part):
+            _remove_own(part)
 
 
 def execute(store: Store, workspace: Workspace, plan: Plan, approval: str) -> ExecutionReport:
@@ -197,7 +215,16 @@ def _update_db(store: Store, photo_id: int, old: str, new: str, companions: list
 def _revert(root: Path, mode: str, entry: dict[str, Any], *, confirmed: bool) -> str | None:
     """한 파일을 되돌린다. None은 성공, 'already'는 할 일 없음, 그 밖은 실패 이유.
 
-    confirmed는 완료 기록까지 남았다는 뜻이다. 없으면 대상 파일이 우리 것인지 확신할 수 없다.
+    다른 프로그램이 파일을 잡고 있어도 나머지 파일은 계속 되돌리도록 OS 오류를 실패 이유로 바꾼다.
+    """
+    try:
+        return _revert_file(root, mode, entry, confirmed=confirmed)
+    except OSError as exc:
+        return exc.strerror or str(exc)
+
+
+def _revert_file(root: Path, mode: str, entry: dict[str, Any], *, confirmed: bool) -> str | None:
+    """confirmed는 완료 기록까지 남았다는 뜻이다. 없으면 대상 파일이 우리 것인지 확신할 수 없다.
     """
     src, dst = _inside(root, entry["src"]), _inside(root, entry["dst"])
     if not os.path.lexists(dst):
@@ -212,7 +239,7 @@ def _revert(root: Path, mode: str, entry: dict[str, Any], *, confirmed: bool) ->
             return "복사본이 수정되어 지우지 않았습니다"
         if not confirmed:
             return "실행이 중단된 지점의 파일이라 지우지 않았습니다. 직접 확인해 주세요"
-        os.unlink(dst)
+        _remove_own(dst)
         return None
     if src.exists():
         if same and src.samefile(dst):  # 하드링크 생성 직후 중단된 경우
@@ -220,10 +247,7 @@ def _revert(root: Path, mode: str, entry: dict[str, Any], *, confirmed: bool) ->
             return None
         return "원래 자리에 다른 파일이 있어 덮어쓰지 않았습니다"
     src.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        _rename_new(dst, src)  # 내용이 바뀌었어도(보정 저장 등) 위치만 되돌린다
-    except OSError as exc:
-        return exc.strerror or str(exc)
+    _rename_new(dst, src)  # 내용이 바뀌었어도(보정 저장 등) 위치만 되돌린다
     return None
 
 

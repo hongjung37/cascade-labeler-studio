@@ -26,6 +26,7 @@ RAW_EXT = {".arw", ".cr2", ".cr3", ".nef", ".raf", ".dng", ".orf", ".rw2"}
 SIDECAR_EXT = {".xmp", ".aae", ".pp3", ".dop"}
 # Windows 클라우드 자리표시자(OneDrive, Drive 스트리밍): 읽는 순간 내려받는다
 _CLOUD_ATTRS = 0x1000 | 0x40000 | 0x400000
+_JUNCTION_TAG = 0xA0000003  # IO_REPARSE_TAG_MOUNT_POINT
 Progress = Callable[[int, int], None]
 
 
@@ -57,6 +58,16 @@ class _Found:
     cloud: bool
 
 
+def _is_link(entry: os.DirEntry[str]) -> bool:
+    """심볼릭 링크와 Windows 정션. 정션은 is_symlink()가 False라서 따로 본다(is_junction은 3.12부터).
+
+    OneDrive 같은 클라우드 폴더도 reparse point이므로 정션 태그만 골라낸다.
+    """
+    if entry.is_symlink():
+        return True
+    return os.name == "nt" and entry.stat(follow_symlinks=False).st_reparse_tag == _JUNCTION_TAG  # type: ignore[attr-defined]
+
+
 def _walk(root: Path, skip: Path, report: ScanReport) -> Iterator[_Found]:
     stack = [root]
     while stack:
@@ -67,7 +78,7 @@ def _walk(root: Path, skip: Path, report: ScanReport) -> Iterator[_Found]:
             report.unreadable_dirs += 1
             continue
         for entry in entries:
-            if entry.name.startswith((".", "$", "~")) or entry.is_symlink():
+            if entry.name.startswith((".", "$", "~")) or _is_link(entry):
                 continue
             path = Path(entry.path)
             if entry.is_dir(follow_symlinks=False):

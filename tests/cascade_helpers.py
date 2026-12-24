@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import shutil
 import tempfile
 import unittest
@@ -26,6 +27,16 @@ def tree_hashes(root: Path) -> dict[str, str]:
         for p in sorted(root.rglob("*"))
         if p.is_file()
     }
+
+
+def link_dir(link: Path, target: Path) -> None:
+    """폴더 링크를 만든다. Windows에서는 관리자 권한이 필요 없는 정션을 쓴다."""
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
 
 
 def save_photo(path: Path, category: str = "피규어", seed: int = 1, *, jitter: int = 0, defect: str | None = None,
