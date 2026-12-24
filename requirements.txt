@@ -2,6 +2,7 @@ numpy>=1.26
 Pillow>=10.1
 pydantic>=2.8
 python-dotenv>=1.0
-# 실제 Batch API를 쓸 때만 필요하다. 목 모드와 테스트는 없어도 동작한다.
+# Only needed for the real Batch API. Mock mode and the tests work without them.
+# Keep this file ASCII: older pip reads it in the system code page (cp949 on Korean Windows).
 openai>=1.66
 google-genai>=1.50
